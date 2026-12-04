@@ -4,7 +4,7 @@
 set -e
 cd ${0:A:h}
 
-swiftc -O -swift-version 5 -import-objc-header VirtualDisplay.h main.swift -o wow-span
+swiftc -O -swift-version 5 -import-objc-header VirtualDisplay.h main.swift Preferences.swift -o wow-span
 swiftc -O unmirror.swift -o unmirror
 
 # A STABLE designated requirement, so the macOS permission grants survive a rebuild.
@@ -41,7 +41,7 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>com.scottlandes.wow-span</string>
   <key>CFBundleName</key><string>WowSpan</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>2.3.0</string>
+  <key>CFBundleShortVersionString</key><string>2.4.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
@@ -62,5 +62,23 @@ echo "build.sh: designated requirement: $(codesign -d -r- "$bundle" 2>&1 | grep 
 
 # The bare binary is a second TCC identity; drop it so there is only one app to grant.
 rm -f wow-span
+
+control="WowSpan Control.app"
+mkdir -p "$control/Contents/MacOS"
+swiftc -O -swift-version 5 Control/main.swift Preferences.swift -o "$control/Contents/MacOS/WowSpanControl"
+cat > "$control/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleDisplayName</key><string>WowSpan Control</string>
+  <key>CFBundleExecutable</key><string>WowSpanControl</string>
+  <key>CFBundleIdentifier</key><string>com.scottlandes.wow-span.control</string>
+  <key>CFBundleName</key><string>WowSpan Control</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>2.4.0</string>
+</dict></plist>
+PLIST
+codesign -f -s "${identity:--}" --timestamp=none "$control"
+codesign --verify --strict "$control"
 
 ./WowSpan.app/Contents/MacOS/wow-span --selftest

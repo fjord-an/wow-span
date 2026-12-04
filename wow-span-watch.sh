@@ -9,6 +9,7 @@
 #
 # Offhand's account-wide on/off switch, as WoW last saved it, decides whether we run at all.
 dir=${0:A:h}
+zmodload zsh/datetime
 # macOS truncates process names at 16 characters ("World of Warcraf"), so
 # pgrep -x 'World of Warcraft' never matches. Match the full path instead.
 wow_pid() { pgrep -f 'World of Warcraft\.app/Contents/MacOS/World of Warcraft' | head -1; }
@@ -17,6 +18,11 @@ helper() { pgrep -f 'WowSpan\.app/Contents/MacOS/wow-span' >/dev/null 2>&1; }
 offhand_on() {
   local -a saves=("$wtf"/Account/*/SavedVariables/Offhand.lua(N))
   (( ${#saves} == 0 )) || ! grep -qs '^\["enabled"\] = false' "${saves[@]}"
+}
+# The app stays resident for its controls even when the shared preference is off.
+span_enabled() {
+  local enabled=$(defaults read com.scottlandes.wow-span WowSpanEnabled 2>/dev/null)
+  [[ $enabled != 0 ]]
 }
 # WoW saves its window size on quit and it drifts (resizes, macOS clamping), but Offhand only
 # recognizes a canvas of the exact pixel size it was set up on. Pin it back to the biggest window
@@ -31,7 +37,7 @@ hardware_cursor() {
   sed -i '' 's/^SET HardwareCursor .*/SET HardwareCursor "1"/' "$wtf/Config.wtf"
 }
 pin_window() {
-  if ! offhand_on; then set_window $normal_window; return; fi
+  if ! offhand_on || ! span_enabled; then set_window $normal_window; return; fi
   hardware_cursor
   local size=$(grep -o '[0-9]*x[0-9]* is live' "$dir/run.log" | tail -1 | cut -d' ' -f1)
   [[ -n $size ]] || return

@@ -2,7 +2,7 @@
 // WoW runs Windowed on the virtual display, so Offhand sees one wide monitor; the mirror hides
 // the title bar. Ctrl-C to quit: the virtual display vanishes with the process.
 import AppKit
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 import Darwin
 
 let refreshRate = 60.0  // calibration knob: match your slowest screen
@@ -21,6 +21,12 @@ func slices(_ sizes: [CGSize]) -> (CGSize, [CGRect]) {
     return (CGSize(width: x, height: h), rects)
 }
 
+if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--selftest-preferences" {
+    let prefs = SpanPreferences(domain: CommandLine.arguments[2])
+    let expected = CommandLine.arguments[3] == "on"
+    exit(prefs.enabled == expected && prefs.showsMenuBar == expected ? 0 : 1)
+}
+
 if CommandLine.arguments.contains("--selftest") {
     var (size, r) = slices([CGSize(width: 1920, height: 1080), CGSize(width: 900, height: 1600)])  // 16:9 game screen + portrait side screen
     precondition(size == CGSize(width: 2528, height: 1080))
@@ -32,12 +38,12 @@ if CommandLine.arguments.contains("--selftest") {
     precondition(clamp(CGPoint(x: -700, y: 1000), to: game) == CGPoint(x: -714, y: 1000),
                  "a pointer at the crop's right edge must stay inside the game")
     let span = CGRect(x: -2528, y: 0, width: 2528, height: 1080)
-    precondition(gameContent(in: span, on: span) == CGRect(x: 0, y: 28, width: 2528, height: 1052))
+    precondition(Span.gameContent(in: span, on: span) == CGRect(x: 0, y: 28, width: 2528, height: 1052))
     let displaced = CGRect(x: -2548, y: 31, width: 1815, height: 1049)
-    precondition(gameContent(in: span.offsetBy(dx: -20, dy: 0), on: span) == CGRect(x: 0, y: 28, width: 2508, height: 1052))
-    precondition(gameContent(in: displaced, on: span) == CGRect(x: 0, y: 59, width: 1795, height: 1021),
+    precondition(Span.gameContent(in: span.offsetBy(dx: -20, dy: 0), on: span) == CGRect(x: 0, y: 28, width: 2508, height: 1052))
+    precondition(Span.gameContent(in: displaced, on: span) == CGRect(x: 0, y: 59, width: 1795, height: 1021),
                  "a narrow window still needs its entire client area mirrored")
-    precondition(windowNeedsPlacement(displaced, on: span) && !windowNeedsPlacement(span, on: span))
+    precondition(Span.windowNeedsPlacement(displaced, on: span) && !Span.windowNeedsPlacement(span, on: span))
     precondition(clamp(CGPoint(x: 1950, y: 540), to: CGRect(x: 0, y: 0, width: 1920, height: 1080), allowRightEdge: true).x == 1920,
                  "keeping the pointer off the span must not block Lan Mouse's hand-off")
     // The mirrored strip is upright: a pointer at the top of the game area is at the top of the
@@ -53,21 +59,25 @@ if CommandLine.arguments.contains("--selftest") {
     let offsetCanvas = canvasBounds.offsetBy(dx: 0, dy: -376)
     precondition(layerY(forCanvasY: offsetCanvas.minY + strip.minY, source: strip, canvas: offsetCanvas, windowHeight: 1312) == 1312,
                  "a display offset above the main display must not shift the arrow hotspot")
-    print("ok"); exit(0)
-}
-
-// Single instance. Two helpers would fight over the same virtual display: the second one's
-// CGVirtualDisplay uses the same vendor/product/serial, and when it is torn down it takes the
-// FIRST one's canvas with it. That is what tore the canvas out from under a running game.
-// Hold an exclusive lock for our lifetime; the kernel releases it when we exit, however we exit.
-// The self-test runs before the lock, so a build can be verified while a helper is live.
-let lockPath = (NSTemporaryDirectory() as NSString).appendingPathComponent("com.scottlandes.wow-span.lock")
-let lockFD = open(lockPath, O_CREAT | O_RDWR, 0o644)
-if lockFD >= 0 {
-    if flock(lockFD, LOCK_EX | LOCK_NB) != 0 {
-        print("wow-span: another instance is already running; exiting")
-        exit(0)
+    let suite = SpanPreferences.domain + ".selftest." + UUID().uuidString
+    let prefs = SpanPreferences(domain: suite)
+    func checkChild(_ expected: String) {
+        let child = Process()
+        child.executableURL = Bundle.main.executableURL
+        child.arguments = ["--selftest-preferences", suite, expected]
+        try! child.run()
+        child.waitUntilExit()
+        precondition(child.terminationStatus == 0, "both preferences must persist across processes")
     }
+    precondition(prefs.enabled && prefs.showsMenuBar)
+    prefs.setEnabled(false)
+    prefs.setShowsMenuBar(false)
+    checkChild("off")
+    prefs.setEnabled(true)
+    prefs.setShowsMenuBar(true)
+    checkChild("on")
+    prefs.defaults.removePersistentDomain(forName: suite)
+    print("ok"); exit(0)
 }
 
 setvbuf(stdout, nil, _IONBF, 0)
@@ -93,12 +103,6 @@ func fail(_ message: String) -> Never {
 // watcher never uses it, so there is no way to end up in a dialog loop.
 func hasAccessibility() -> Bool { AXIsProcessTrusted() }
 func hasScreenRecording() -> Bool { CGPreflightScreenCaptureAccess() }
-func missingPermissions() -> [String] {
-    [
-        hasAccessibility() ? nil : "Accessibility",
-        hasScreenRecording() ? nil : "Screen & System Audio Recording"
-    ].compactMap { $0 }
-}
 let settingsURLs = [
     "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
@@ -111,6 +115,15 @@ if CommandLine.arguments.contains("--grant") {
     for url in settingsURLs { NSWorkspace.shared.open(URL(string: url)!) }
     print("wow-span: System Settings is open. Turn on WowSpan under both lists, then quit and reopen the app.")
     print("wow-span: the grant sticks across rebuilds, so this is only needed once.")
+    exit(0)
+}
+
+// Two helpers would fight over the same virtual display identity. Hold the lock for our
+// lifetime. Non-display commands run before the lock so they work while the helper is live.
+let lockPath = (NSTemporaryDirectory() as NSString).appendingPathComponent("com.scottlandes.wow-span.lock")
+let lockFD = open(lockPath, O_CREAT | O_RDWR, 0o644)
+if lockFD >= 0 && flock(lockFD, LOCK_EX | LOCK_NB) != 0 {
+    print("wow-span: another instance is already running; exiting")
     exit(0)
 }
 
@@ -129,24 +142,13 @@ final class OnboardingActions: NSObject {
     @objc func reveal() { revealApp() }
 }
 
-final class OnboardingDelegate: NSObject, NSWindowDelegate {
-    var closed = false
-    func windowWillClose(_ notification: Notification) { closed = true }
-}
-
-func runOnboarding() -> Bool {
-    let app = NSApplication.shared
-    app.setActivationPolicy(.regular)
-    app.activate(ignoringOtherApps: true)
-
+func makeOnboarding() -> (NSWindow, OnboardingActions, (Bool, Bool, Bool) -> Void) {
     let size = NSSize(width: 560, height: 330)
     let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                           styleMask: [.titled, .closable],
                           backing: .buffered, defer: false)
     window.title = "WowSpan — permissions"
     window.isReleasedWhenClosed = false
-    let delegate = OnboardingDelegate()
-    window.delegate = delegate
     let content = NSView(frame: NSRect(origin: .zero, size: size))
     window.contentView = content
 
@@ -177,13 +179,13 @@ func runOnboarding() -> Bool {
     }
 
     let screenLabel = label("Screen Recording", NSRect(x: 20, y: 166, width: 200, height: 18), size: 13, bold: true)
-    let screenStatus = label("", NSRect(x: 210, y: 166, width: 200, height: 18))
-    let screenButton = button("Open Screen Recording settings", NSRect(x: 400, y: 162, width: 160, height: 24), #selector(OnboardingActions.screenRecording))
+    let screenStatus = label("", NSRect(x: 210, y: 166, width: 105, height: 18))
+    let screenButton = button("Open Screen Recording settings", NSRect(x: 315, y: 162, width: 225, height: 24), #selector(OnboardingActions.screenRecording))
     content.addSubview(screenLabel); content.addSubview(screenStatus); content.addSubview(screenButton)
 
     let accessLabel = label("Accessibility", NSRect(x: 20, y: 126, width: 200, height: 18), size: 13, bold: true)
-    let accessStatus = label("", NSRect(x: 210, y: 126, width: 200, height: 18))
-    let accessButton = button("Open Accessibility settings", NSRect(x: 400, y: 122, width: 160, height: 24), #selector(OnboardingActions.accessibility))
+    let accessStatus = label("", NSRect(x: 210, y: 126, width: 105, height: 18))
+    let accessButton = button("Open Accessibility settings", NSRect(x: 315, y: 122, width: 225, height: 24), #selector(OnboardingActions.accessibility))
     content.addSubview(accessLabel); content.addSubview(accessStatus); content.addSubview(accessButton)
 
     let revealButton = button("Reveal WowSpan.app in Finder", NSRect(x: 20, y: 88, width: 210, height: 24), #selector(OnboardingActions.reveal))
@@ -205,346 +207,362 @@ func runOnboarding() -> Bool {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: Bundle.main.bundlePath)])
     }
 
-    window.makeKeyAndOrderFront(nil)
-    // Raise the standard prompts once. macOS shows them at most once per app, so this can never
-    // become a dialog loop - and if the user already answered, the window explains the rest.
-    _ = CGRequestScreenCaptureAccess()
-    _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary)
-
-    var granted = false
-    var timer: Timer?
-    timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
-        let screen = hasScreenRecording()
-        let access = hasAccessibility()
+    window.center()
+    return (window, actions, { screen, access, enabled in
         screenStatus.stringValue = screen ? "granted" : "not granted"
         screenStatus.textColor = screen ? .systemGreen : .systemRed
         accessStatus.stringValue = access ? "granted" : "not granted"
         accessStatus.textColor = access ? .systemGreen : .systemRed
         if screen && access {
-            granted = true
-            status.stringValue = "All set — starting the canvas now."
-            timer?.invalidate()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-                window.orderOut(nil)
-                app.setActivationPolicy(.accessory)
-            }
+            status.stringValue = enabled ? "All set — WowSpan is enabled." : "All set — turn on Enabled to start the canvas."
         } else {
-            status.stringValue = "Turn on what is missing above. This window updates itself, and wow-span starts as soon as both are granted."
+            status.stringValue = "Turn on what is missing above. This window updates itself. If macOS requests a restart for Screen Recording, quit and reopen WowSpan."
         }
-    }
-    timer?.tolerance = 0.25
-
-    while !granted && !delegate.closed {
-        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-    }
-    return granted
+    })
 }
 
-// Check both before creating the display. An unusable canvas must not attract WoW's window.
-let missing = missingPermissions()
-if !missing.isEmpty {
-    print("wow-span: macOS has not granted " + missing.joined(separator: " and ") + "; showing the setup window.")
-    if !runOnboarding() {
-        print("wow-span: setup was not completed; quitting.")
-        exit(1)
-    }
-}
-
-let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
-
-let physical = NSScreen.screens.sorted { $0.frame.minX < $1.frame.minX }
-guard !physical.isEmpty else { fail("no physical displays available") }
-let (vsize, rects) = slices(physical.map(\.frame.size))
-
-// Snapshot each real screen's mode and origin; creating the virtual display can disturb both.
 func displayID(_ s: NSScreen) -> CGDirectDisplayID { s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as! CGDirectDisplayID }
-let saved = physical.map { s -> (CGDirectDisplayID, CGDisplayMode, CGRect) in
-    let id = displayID(s); return (id, CGDisplayCopyDisplayMode(id)!, CGDisplayBounds(id))
-}
 
-let desc = CGVirtualDisplayDescriptor()
-desc.queue = .main
-desc.name = "WoW Span"
-desc.maxPixelsWide = UInt32(vsize.width) * UInt32(scale)
-desc.maxPixelsHigh = UInt32(vsize.height) * UInt32(scale)
-desc.sizeInMillimeters = CGSize(width: vsize.width * 0.265, height: vsize.height * 0.265)
-desc.vendorID = 0xF0F0; desc.productID = 1; desc.serialNum = 1
-guard let vd = CGVirtualDisplay(descriptor: desc) else { fail("could not create virtual display") }
-let settings = CGVirtualDisplaySettings()
-settings.hiDPI = scale == 2 ? 1 : 0
-settings.modes = [CGVirtualDisplayMode(width: UInt32(vsize.width) * UInt32(scale), height: UInt32(vsize.height) * UInt32(scale), refreshRate: refreshRate)!,
-                  CGVirtualDisplayMode(width: UInt32(vsize.width), height: UInt32(vsize.height), refreshRate: refreshRate)!]
-guard vd.apply(settings) else { fail("could not configure virtual display") }
+@MainActor final class Span {
+    let vsize: CGSize
+    let rects: [CGRect]
+    let saved: [(CGDirectDisplayID, CGDisplayMode, CGRect)]
+    var vd: CGVirtualDisplay!
+    let mirror = Mirror()
+    var tickTimer: Timer?
+    var cursorMonitor: Any?
+    var focusObserver: NSObjectProtocol?
+    var onVisibilityChanged: (() -> Void)?
+    var display: SCDisplay?
+    var stream: SCStream?
+    var captureTask: Task<Void, Never>?
+    var preparation: Task<Void, Never>?
 
-// macOS auto-mirrors a new display onto the main one, and leaves the real screens mirrored
-// when it goes away. Force it standalone, to the right of every physical screen.
-func placeVirtual() -> Bool {
-    var cfg: CGDisplayConfigRef?
-    CGBeginDisplayConfiguration(&cfg)
-    CGConfigureDisplayMirrorOfDisplay(cfg, vd.displayID, kCGNullDirectDisplay)
-    for (id, mode, b) in saved {
-        CGConfigureDisplayMirrorOfDisplay(cfg, id, kCGNullDirectDisplay)
-        // Re-applying an unchanged mode resets rotation, so only restore what macOS actually changed.
-        if CGDisplayCopyDisplayMode(id)?.ioDisplayModeID != mode.ioDisplayModeID {
-            CGConfigureDisplayWithDisplayMode(cfg, id, mode, nil)
+    init() {
+        let physical = NSScreen.screens.sorted { $0.frame.minX < $1.frame.minX }
+        guard !physical.isEmpty else { fail("no physical displays available") }
+        (vsize, rects) = slices(physical.map(\.frame.size))
+
+        // Snapshot each real screen's mode and origin; creating the virtual display can disturb both.
+        saved = physical.map { s -> (CGDirectDisplayID, CGDisplayMode, CGRect) in
+            let id = displayID(s); return (id, CGDisplayCopyDisplayMode(id)!, CGDisplayBounds(id))
         }
-        CGConfigureDisplayOrigin(cfg, id, Int32(b.minX), Int32(b.minY))
+
+        let desc = CGVirtualDisplayDescriptor()
+        desc.queue = .main
+        desc.name = "WoW Span"
+        desc.maxPixelsWide = UInt32(vsize.width) * UInt32(scale)
+        desc.maxPixelsHigh = UInt32(vsize.height) * UInt32(scale)
+        desc.sizeInMillimeters = CGSize(width: vsize.width * 0.265, height: vsize.height * 0.265)
+        desc.vendorID = 0xF0F0; desc.productID = 1; desc.serialNum = 1
+        guard let display = CGVirtualDisplay(descriptor: desc) else { fail("could not create virtual display") }
+        vd = display
+        let settings = CGVirtualDisplaySettings()
+        settings.hiDPI = scale == 2 ? 1 : 0
+        settings.modes = [CGVirtualDisplayMode(width: UInt32(vsize.width) * UInt32(scale), height: UInt32(vsize.height) * UInt32(scale), refreshRate: refreshRate)!,
+                          CGVirtualDisplayMode(width: UInt32(vsize.width), height: UInt32(vsize.height), refreshRate: refreshRate)!]
+        guard vd.apply(settings) else { fail("could not configure virtual display") }
+        makeWindows(on: physical)
     }
-    // Put the canvas to the LEFT of every physical screen, not to the right.
-    //
-    // Lan Mouse (and other edge-barrier tools) compute ONE union box over ALL active displays
-    // and put their right-edge barrier at that box's right edge. With the canvas on the right,
-    // the union box's right edge sits off the physical desktop - so the pointer
-    // hand-off to the other machine silently stops working. On the left, the union box's right
-    // edge stays at the real right edge of the physical screens and the barrier lands where
-    // it belongs.
-    let left = saved.map { $0.2.minX }.min()!
-    CGConfigureDisplayOrigin(cfg, vd.displayID, Int32(left - vsize.width), 0)
-    // Pick the mode that is vsize in points at the requested pixel scale.
-    let opts = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
-    if let modes = CGDisplayCopyAllDisplayModes(vd.displayID, opts) as? [CGDisplayMode],
-       let m = modes.first(where: { $0.width == Int(vsize.width) && $0.pixelWidth == Int(vsize.width) * scale }) {
-        CGConfigureDisplayWithDisplayMode(cfg, vd.displayID, m, nil)
-    } else { print("wow-span: no \(scale)x mode offered; continuing at default") }
-    return CGCompleteDisplayConfiguration(cfg, .forSession) == .success
-}
 
-final class Mirror: NSObject, SCStreamOutput, SCStreamDelegate {
-    var layers: [CALayer] = []
-    // Screen output is delivered on the main queue, alongside the mirror and cursor timers.
-    private(set) var hasFrame = false
-    private(set) var lastDelivery: TimeInterval?
-    private(set) var deliveredFirstFrame = false
-
-    func stream(_ s: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen,
-              let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-              let rawStatus = attachments.first?[.status] as? Int,
-              let status = SCFrameStatus(rawValue: rawStatus) else { return }
-        switch status {
-        case .complete, .started:
-            guard let pb = sb.imageBuffer,
-                  let surface = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() else { return }
-            lastDelivery = ProcessInfo.processInfo.systemUptime
-            CATransaction.begin(); CATransaction.setDisableActions(true)
-            for layer in layers { layer.contents = surface }
-            CATransaction.commit()
-            hasFrame = true
-            if !deliveredFirstFrame {
-                deliveredFirstFrame = true
-                print("wow-span: virtual display \"WoW Span\" \(Int(vsize.width))x\(Int(vsize.height)) is live.")
+    // macOS auto-mirrors a new display onto the main one, and leaves the real screens mirrored
+    // when it goes away. Force it standalone.
+    func placeVirtual() -> Bool {
+        var cfg: CGDisplayConfigRef?
+        CGBeginDisplayConfiguration(&cfg)
+        CGConfigureDisplayMirrorOfDisplay(cfg, vd.displayID, kCGNullDirectDisplay)
+        for (id, mode, b) in saved {
+            CGConfigureDisplayMirrorOfDisplay(cfg, id, kCGNullDirectDisplay)
+            // Re-applying an unchanged mode resets rotation, so only restore what macOS actually changed.
+            if CGDisplayCopyDisplayMode(id)?.ioDisplayModeID != mode.ioDisplayModeID {
+                CGConfigureDisplayWithDisplayMode(cfg, id, mode, nil)
             }
-        case .idle:
-            lastDelivery = ProcessInfo.processInfo.systemUptime
-        case .blank, .suspended, .stopped:
+            CGConfigureDisplayOrigin(cfg, id, Int32(b.minX), Int32(b.minY))
+        }
+        // Put the canvas to the LEFT of every physical screen, not to the right.
+        //
+        // Lan Mouse (and other edge-barrier tools) compute ONE union box over ALL active displays
+        // and put their right-edge barrier at that box's right edge. With the canvas on the right,
+        // the union box's right edge sits off the physical desktop - so the pointer
+        // hand-off to the other machine silently stops working. On the left, the union box's right
+        // edge stays at the real right edge of the physical screens and the barrier lands where
+        // it belongs.
+        let left = saved.map { $0.2.minX }.min()!
+        CGConfigureDisplayOrigin(cfg, vd.displayID, Int32(left - vsize.width), 0)
+        // Pick the mode that is vsize in points at the requested pixel scale.
+        let opts = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
+        if let modes = CGDisplayCopyAllDisplayModes(vd.displayID, opts) as? [CGDisplayMode],
+           let m = modes.first(where: { $0.width == Int(vsize.width) && $0.pixelWidth == Int(vsize.width) * scale }) {
+            CGConfigureDisplayWithDisplayMode(cfg, vd.displayID, m, nil)
+        } else { print("wow-span: no \(scale)x mode offered; continuing at default") }
+        return CGCompleteDisplayConfiguration(cfg, .forSession) == .success
+    }
+
+    @MainActor final class Mirror: NSObject, SCStreamOutput, SCStreamDelegate {
+        var layers: [CALayer] = []
+        weak var currentStream: SCStream?
+        var onFirstFrame: (() -> Void)?
+        // Screen output is delivered on the main queue, alongside the mirror and cursor timers.
+        private(set) var hasFrame = false
+        private(set) var lastDelivery: TimeInterval?
+        private(set) var deliveredFirstFrame = false
+
+        nonisolated func stream(_ s: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
+            MainActor.assumeIsolated { receive(sb, of: type, from: s) }
+        }
+
+        private func receive(_ sb: CMSampleBuffer, of type: SCStreamOutputType, from s: SCStream) {
+            guard s === currentStream, type == .screen,
+                  let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+                  let rawStatus = attachments.first?[.status] as? Int,
+                  let status = SCFrameStatus(rawValue: rawStatus) else { return }
+            switch status {
+            case .complete, .started:
+                guard let pb = sb.imageBuffer,
+                      let surface = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() else { return }
+                lastDelivery = ProcessInfo.processInfo.systemUptime
+                CATransaction.begin(); CATransaction.setDisableActions(true)
+                for layer in layers { layer.contents = surface }
+                CATransaction.commit()
+                hasFrame = true
+                if !deliveredFirstFrame {
+                    deliveredFirstFrame = true
+                    print("wow-span: capture is delivering frames")
+                    onFirstFrame?()
+                }
+            case .idle:
+                lastDelivery = ProcessInfo.processInfo.systemUptime
+            case .blank, .suspended, .stopped:
+                hasFrame = false
+            @unknown default:
+                break
+            }
+        }
+
+        nonisolated func stream(_ stream: SCStream, didStopWithError error: Error) {
+            let id = ObjectIdentifier(stream)
+            DispatchQueue.main.async {
+                if self.currentStream.map(ObjectIdentifier.init) == id { fail("capture stopped: \(error)") }
+            }
+        }
+
+        func reset() {
+            currentStream = nil
             hasFrame = false
-        @unknown default:
-            break
+            lastDelivery = nil
+            deliveredFirstFrame = false
+            for layer in layers { layer.contents = nil }
         }
     }
 
-    func stream(_ stream: SCStream, didStopWithError error: Error) {
-        DispatchQueue.main.async { fail("capture stopped: \(error)") }
-    }
-}
-let mirror = Mirror()
-
-// One borderless, click-through window per physical screen, showing its slice.
-var windows: [NSWindow] = []
-var windowDisplays: [CGDirectDisplayID] = []
-// A LOCAL cursor, drawn on the physical screens at the live pointer position.
-//
-// WoW's own cursor is baked into the game frame, so the pointer you see is one game frame plus
-// capture plus present behind your real pointer - which makes clicking on bags and targets feel
-// imprecise. Instead the game stops drawing a cursor (HardwareCursor 1), macOS's cursor is kept
-// out of the capture (showsCursor = false), and this draws the system arrow at the pointer's
-// current position without waiting for the next captured frame.
-let cursorHeightInCanvasPoints: CGFloat = 34   // calibration knob: how tall the arrow is on the span
-let arrow = NSCursor.arrow
-let arrowSize = arrow.image.size
-let arrowImage = arrow.image.cgImage(forProposedRect: nil, context: nil, hints: nil)
-var cursorLayers: [CALayer] = []
-for (screen, r) in zip(physical, rects) {
-    let w = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
-    w.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
-    w.ignoresMouseEvents = true
-    w.collectionBehavior = [.canJoinAllSpaces, .stationary]
-    w.backgroundColor = .black
-    let v = NSView(); v.wantsLayer = true
-    v.layer!.contentsGravity = .resize
-    v.layer!.contentsRect = CGRect(x: r.minX / vsize.width, y: r.minY / vsize.height,
-                                   width: r.width / vsize.width, height: r.height / vsize.height)
-    w.contentView = v
-    w.setFrame(screen.frame, display: false)
-    if let arrowImage {
-        let cursor = CALayer()
-        // A pointer should jump to the latest position, never animate toward it.
-        cursor.actions = ["position": NSNull(), "bounds": NSNull(), "hidden": NSNull()]
-        cursor.anchorPoint = CGPoint(x: arrow.hotSpot.x / arrowSize.width, y: 1 - arrow.hotSpot.y / arrowSize.height)
-        cursor.contents = arrowImage
-        cursor.contentsGravity = .resize
-        cursor.isHidden = true
-        v.layer!.addSublayer(cursor)
-        cursorLayers.append(cursor)
-    }
-    windows.append(w); mirror.layers.append(v.layer!)
-    windowDisplays.append(displayID(screen))
-}
-
-// Mirror only while the frontmost window (first normal-layer window, front-to-back) sits on the
-// virtual display, so Cmd-Tab away gives you your normal desktop back.
-// (NSWorkspace.frontmostApplication is nil for a command-line process, so don't use it.)
-// Windowed WoW (which Offhand requires) keeps the display's shape for its game area and puts a
-// title bar on top, so it never quite fills the display. Mirror only the game area: the bottom
-// `width / aspect` rows of the window. Returns that rect in virtual-display points, top-left origin.
-var active = false
-let wowOwner = "Wow"  // WoW's process name in the window list
-
-// Anything else that opens on the invisible display (e.g. a browser link clicked in WoW) can't be
-// seen or reached, so move it onto the main display.
-func rescueStrayWindows() {
-    let vb = CGDisplayBounds(vd.displayID)
-    guard let list = CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return }
-    for w in list where (w[kCGWindowLayer as String] as? Int) == 0 && (w[kCGWindowOwnerName as String] as? String) != wowOwner {
-        guard let b = w[kCGWindowBounds as String], let r = CGRect(dictionaryRepresentation: b as! CFDictionary),
-              r.width > 100, r.height > 100, vb.contains(CGPoint(x: r.midX, y: r.midY)),
-              let pid = w[kCGWindowOwnerPID as String] as? pid_t else { continue }
-        var wins: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXWindowsAttribute as CFString, &wins) == .success,
-              let axWindows = wins as? [AXUIElement] else { continue }
-        for ax in axWindows {
-            var pos: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(ax, kAXPositionAttribute as CFString, &pos) == .success else { continue }
-            var p = CGPoint.zero
-            AXValueGetValue(pos as! AXValue, .cgPoint, &p)
-            guard vb.contains(CGPoint(x: p.x + 50, y: p.y + 50)) else { continue }
-            var target = CGPoint(x: 50, y: 50)  // top-left of the main display
-            AXUIElementSetAttributeValue(ax, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &target)!)
+    // One borderless, click-through window per physical screen, showing its slice.
+    var windows: [NSWindow] = []
+    var windowDisplays: [CGDirectDisplayID] = []
+    // A LOCAL cursor, drawn on the physical screens at the live pointer position.
+    //
+    // WoW's own cursor is baked into the game frame, so the pointer you see is one game frame plus
+    // capture plus present behind your real pointer - which makes clicking on bags and targets feel
+    // imprecise. Instead the game stops drawing a cursor (HardwareCursor 1), macOS's cursor is kept
+    // out of the capture (showsCursor = false), and this draws the system arrow at the pointer's
+    // current position without waiting for the next captured frame.
+    let cursorHeightInCanvasPoints: CGFloat = 34   // calibration knob: how tall the arrow is on the span
+    let arrow = NSCursor.arrow
+    var arrowSize: CGSize { arrow.image.size }
+    var cursorLayers: [CALayer] = []
+    func makeWindows(on physical: [NSScreen]) {
+        let arrowImage = arrow.image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        for (screen, r) in zip(physical, rects) {
+            let w = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            w.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
+            w.ignoresMouseEvents = true
+            w.collectionBehavior = [.canJoinAllSpaces, .stationary]
+            w.backgroundColor = .black
+            let v = NSView(); v.wantsLayer = true
+            v.layer!.contentsGravity = .resize
+            v.layer!.contentsRect = CGRect(x: r.minX / vsize.width, y: r.minY / vsize.height,
+                                           width: r.width / vsize.width, height: r.height / vsize.height)
+            w.contentView = v
+            w.setFrame(screen.frame, display: false)
+            if let arrowImage {
+                let cursor = CALayer()
+                // A pointer should jump to the latest position, never animate toward it.
+                cursor.actions = ["position": NSNull(), "bounds": NSNull(), "hidden": NSNull()]
+                cursor.anchorPoint = CGPoint(x: arrow.hotSpot.x / arrowSize.width, y: 1 - arrow.hotSpot.y / arrowSize.height)
+                cursor.contents = arrowImage
+                cursor.contentsGravity = .resize
+                cursor.isHidden = true
+                v.layer!.addSublayer(cursor)
+                cursorLayers.append(cursor)
+            }
+            windows.append(w); mirror.layers.append(v.layer!)
+            windowDisplays.append(displayID(screen))
         }
     }
-}
-// Mission Control / App Exposé draw as big Dock windows above everything; step aside while they're up.
-func missionControlOpen() -> Bool {
-    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
-    return list.contains {
-        ($0[kCGWindowOwnerName as String] as? String) == "Dock" && ($0[kCGWindowLayer as String] as? Int ?? 0) >= 18
-            && (($0[kCGWindowBounds as String]).flatMap { CGRect(dictionaryRepresentation: $0 as! CFDictionary) }?.width ?? 0) > 300
-    }
-}
 
-// Try once per WoW window: the client may impose a size limit, and repeatedly fighting that
-// limit would move the game under the player's cursor.
-var placedWoWWindow: CGWindowID?
-func windowNeedsPlacement(_ frame: CGRect, on canvas: CGRect) -> Bool {
-    abs(frame.minX - canvas.minX) > 1 || frame.width < canvas.width - 1
-        || !canvas.contains(CGPoint(x: frame.midX, y: frame.midY))
-}
+    // Mirror only while the frontmost window (first normal-layer window, front-to-back) sits on the
+    // virtual display, so Cmd-Tab away gives you your normal desktop back.
+    // Also check the active app when LaunchServices has one (e.g. the Finder can be frontmost
+    // without owning a normal-layer window).
+    // Windowed WoW (which Offhand requires) keeps the display's shape for its game area and puts a
+    // title bar on top, so it never quite fills the display. Mirror only the game area: the bottom
+    // `width / aspect` rows of the window. Returns that rect in virtual-display points, top-left origin.
+    var active = false
+    let wowOwner = "Wow"  // WoW's process name in the window list
 
-func placeWoWWindow(_ window: [String: Any], on canvas: CGRect) {
-    guard let id = window[kCGWindowNumber as String] as? CGWindowID, id != placedWoWWindow,
-          let pid = window[kCGWindowOwnerPID as String] as? pid_t else { return }
-    var focusedWindow: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute as CFString, &focusedWindow) == .success,
-          let focusedWindow else { return }
-    placedWoWWindow = id
-    let ax = focusedWindow as! AXUIElement
-    var origin = canvas.origin, size = canvas.size
-    let moved = AXUIElementSetAttributeValue(ax, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &origin)!)
-    let resized = AXUIElementSetAttributeValue(ax, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &size)!)
-    if moved != .success || resized != .success {
-        print("wow-span: WoW did not accept full-span placement (position \(moved.rawValue), size \(resized.rawValue)); mirroring the visible game area")
-    }
-}
-
-func gameContent(in frame: CGRect, on canvas: CGRect) -> CGRect? {
-    // Match the windowed title-bar allowance in wow-span-watch.sh. Never mirror the title bar
-    // or map cursor positions into it, even when WoW is too narrow or partly off the canvas.
-    let titleBar: CGFloat = 28
-    guard frame.height > titleBar else { return nil }
-    let content = CGRect(x: frame.minX, y: frame.minY + titleBar, width: frame.width, height: frame.height - titleBar)
-        .intersection(canvas)
-    guard !content.isEmpty else { return nil }
-    return content.offsetBy(dx: -canvas.minX, dy: -canvas.minY)
-}
-
-func gameRectOnVirtual() -> CGRect? {
-    let canvas = CGDisplayBounds(vd.displayID)
-    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
-          let front = list.first(where: { ($0[kCGWindowLayer as String] as? Int) == 0 && ($0[kCGWindowAlpha as String] as? Double ?? 1) > 0 }),
-          (front[kCGWindowOwnerName as String] as? String) == wowOwner,
-          let b = front[kCGWindowBounds as String], let frame = CGRect(dictionaryRepresentation: b as! CFDictionary),
-          frame.width > 400
-    else { return nil }
-    if windowNeedsPlacement(frame, on: canvas) {
-        placeWoWWindow(front, on: canvas)
-    }
-    guard canvas.contains(CGPoint(x: frame.midX, y: frame.midY)) else { return nil }
-    return gameContent(in: frame, on: canvas)
-}
-// Each physical screen shows one slice of `source` (WoW's game area); map a global point between a
-// screen and the matching spot on the virtual display. nil if the point isn't on a mirrored area.
-func mapCursor(_ p: CGPoint, toVirtual: Bool) -> CGPoint? {
-    guard let src = source else { return nil }
-    let vb = CGDisplayBounds(vd.displayID), k = src.width / vsize.width
-    for (r, id) in zip(rects, windowDisplays) {
-        let phys = CGDisplayBounds(id)
-        let virt = CGRect(x: vb.minX + src.minX + r.minX * k, y: vb.minY + src.minY, width: r.width * k, height: src.height)
-        let (from, to) = toVirtual ? (phys, virt) : (virt, phys)
-        if from.contains(p) {
-            return CGPoint(x: to.minX + (p.x - from.minX) * to.width / from.width, y: to.minY + (p.y - from.minY) * to.height / from.height)
+    // Anything else that opens on the invisible display (e.g. a browser link clicked in WoW) can't be
+    // seen or reached, so move it onto the main display.
+    func rescueStrayWindows(in list: [[String: Any]], on vb: CGRect) {
+        for w in list where (w[kCGWindowLayer as String] as? Int) == 0 && (w[kCGWindowOwnerName as String] as? String) != wowOwner {
+            guard let b = w[kCGWindowBounds as String], let r = CGRect(dictionaryRepresentation: b as! CFDictionary),
+                  r.width > 100, r.height > 100, vb.contains(CGPoint(x: r.midX, y: r.midY)),
+                  let pid = w[kCGWindowOwnerPID as String] as? pid_t else { continue }
+            var wins: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXWindowsAttribute as CFString, &wins) == .success,
+                  let axWindows = wins as? [AXUIElement] else { continue }
+            for ax in axWindows {
+                var pos: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(ax, kAXPositionAttribute as CFString, &pos) == .success else { continue }
+                var p = CGPoint.zero
+                AXValueGetValue(pos as! AXValue, .cgPoint, &p)
+                guard vb.contains(CGPoint(x: p.x + 50, y: p.y + 50)) else { continue }
+                var target = CGPoint(x: 50, y: 50)  // top-left of the main display
+                AXUIElementSetAttributeValue(ax, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &target)!)
+            }
         }
     }
-    return nil
-}
-let contentsYFromTop = false  // calibration knob: flip if the mirror shows the title bar instead of the bottom
-var source: CGRect?
-func applyCrop(_ src: CGRect) {
-    let k = src.width / vsize.width
-    for (layer, r) in zip(mirror.layers, rects) {
-        let top = src.minY / vsize.height, h = src.height / vsize.height
-        layer.contentsRect = CGRect(x: (src.minX + r.minX * k) / vsize.width, y: contentsYFromTop ? top : 1 - top - h,
-                                    width: r.width * k / vsize.width, height: h)
-    }
-}
-// Display reconfiguration (ours, or macOS reshuffling) can leave a mirror window off its screen.
-// Recompute from CGDisplayBounds (always fresh; NSScreen frames can be stale) in Cocoa coordinates.
-func realign() {
-    let mainH = CGDisplayBounds(CGMainDisplayID()).height
-    for (w, id) in zip(windows, windowDisplays) {
-        let b = CGDisplayBounds(id)
-        let f = CGRect(x: b.minX, y: mainH - b.maxY, width: b.width, height: b.height)
-        if w.frame != f { w.setFrame(f, display: true) }
-    }
-}
-var captureStartedAt: TimeInterval?
-Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in  // fast enough to step aside for Mission Control
-    if let started = captureStartedAt {
-        let now = ProcessInfo.processInfo.systemUptime
-        if !mirror.deliveredFirstFrame && now - started > 3 {
-            fail("capture started but never delivered a game-display frame")
-        }
-        if active, mirror.hasFrame, let last = mirror.lastDelivery, now - last > 3 {
-            fail("capture stalled; releasing the virtual display")
+    // Mission Control / App Exposé draw as big Dock windows above everything; step aside while they're up.
+    func missionControlOpen(in list: [[String: Any]]) -> Bool {
+        return list.contains {
+            isOnScreen($0) && ($0[kCGWindowOwnerName as String] as? String) == "Dock" && ($0[kCGWindowLayer as String] as? Int ?? 0) >= 18
+                && (($0[kCGWindowBounds as String]).flatMap { CGRect(dictionaryRepresentation: $0 as! CFDictionary) }?.width ?? 0) > 300
         }
     }
-    let src: CGRect?
-    if mirror.hasFrame {
-        realign()
-        rescueStrayWindows()
-        src = missionControlOpen() ? nil : gameRectOnVirtual()
-    } else {
-        src = nil
+
+    func isOnScreen(_ window: [String: Any]) -> Bool {
+        window[kCGWindowIsOnscreen as String] as? Bool == true
     }
-    let now = src != nil
-    // Mission Control shrinks WoW to a thumbnail; only take the game area from the real window, so leaving
-    // maps the cursor through the last true one.
-    if now, let src, src != source { source = src; applyCrop(src) }
-    guard now != active else { return }
-    // Keep the cursor where it appears: map it through the mirror in whichever direction we switch.
-    if let p = CGEvent(source: nil)?.location, let q = mapCursor(p, toVirtual: now) { CGWarpMouseCursorPosition(q) }
-    active = now
-    windows.forEach { now ? $0.orderFrontRegardless() : $0.orderOut(nil) }
+
+    // Try once per WoW window: the client may impose a size limit, and repeatedly fighting that
+    // limit would move the game under the player's cursor.
+    var placedWoWWindow: CGWindowID?
+    nonisolated static func windowNeedsPlacement(_ frame: CGRect, on canvas: CGRect) -> Bool {
+        abs(frame.minX - canvas.minX) > 1 || frame.width < canvas.width - 1
+            || !canvas.contains(CGPoint(x: frame.midX, y: frame.midY))
+    }
+
+    func placeWoWWindow(_ window: [String: Any], on canvas: CGRect) {
+        guard let id = window[kCGWindowNumber as String] as? CGWindowID, id != placedWoWWindow,
+              let pid = window[kCGWindowOwnerPID as String] as? pid_t else { return }
+        var focusedWindow: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute as CFString, &focusedWindow) == .success,
+              let focusedWindow else { return }
+        placedWoWWindow = id
+        let ax = focusedWindow as! AXUIElement
+        var origin = canvas.origin, size = canvas.size
+        let moved = AXUIElementSetAttributeValue(ax, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &origin)!)
+        let resized = AXUIElementSetAttributeValue(ax, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &size)!)
+        if moved != .success || resized != .success {
+            print("wow-span: WoW did not accept full-span placement (position \(moved.rawValue), size \(resized.rawValue)); mirroring the visible game area")
+        }
+    }
+
+    nonisolated static func gameContent(in frame: CGRect, on canvas: CGRect) -> CGRect? {
+        // Match the windowed title-bar allowance in wow-span-watch.sh. Never mirror the title bar
+        // or map cursor positions into it, even when WoW is too narrow or partly off the canvas.
+        let titleBar: CGFloat = 28
+        guard frame.height > titleBar else { return nil }
+        let content = CGRect(x: frame.minX, y: frame.minY + titleBar, width: frame.width, height: frame.height - titleBar)
+            .intersection(canvas)
+        guard !content.isEmpty else { return nil }
+        return content.offsetBy(dx: -canvas.minX, dy: -canvas.minY)
+    }
+
+    func gameRectOnVirtual(in list: [[String: Any]], on canvas: CGRect, frontPID: pid_t?) -> CGRect? {
+        guard let front = list.first(where: { isOnScreen($0) && ($0[kCGWindowLayer as String] as? Int) == 0 && ($0[kCGWindowAlpha as String] as? Double ?? 1) > 0 }),
+              (front[kCGWindowOwnerName as String] as? String) == wowOwner,
+              frontPID == nil || (front[kCGWindowOwnerPID as String] as? pid_t) == frontPID,
+              let b = front[kCGWindowBounds as String], let frame = CGRect(dictionaryRepresentation: b as! CFDictionary),
+              frame.width > 400
+        else { return nil }
+        if Self.windowNeedsPlacement(frame, on: canvas) {
+            placeWoWWindow(front, on: canvas)
+        }
+        guard canvas.contains(CGPoint(x: frame.midX, y: frame.midY)) else { return nil }
+        return Self.gameContent(in: frame, on: canvas)
+    }
+    // Each physical screen shows one slice of `source` (WoW's game area); map a global point between a
+    // screen and the matching spot on the virtual display. nil if the point isn't on a mirrored area.
+    func mapCursor(_ p: CGPoint, toVirtual: Bool) -> CGPoint? {
+        guard let src = source else { return nil }
+        let vb = CGDisplayBounds(vd.displayID), k = src.width / vsize.width
+        for (r, id) in zip(rects, windowDisplays) {
+            let phys = CGDisplayBounds(id)
+            let virt = CGRect(x: vb.minX + src.minX + r.minX * k, y: vb.minY + src.minY, width: r.width * k, height: src.height)
+            let (from, to) = toVirtual ? (phys, virt) : (virt, phys)
+            if from.contains(p) {
+                return CGPoint(x: to.minX + (p.x - from.minX) * to.width / from.width, y: to.minY + (p.y - from.minY) * to.height / from.height)
+            }
+        }
+        return nil
+    }
+    let contentsYFromTop = false  // calibration knob: flip if the mirror shows the title bar instead of the bottom
+    var source: CGRect?
+    func applyCrop(_ src: CGRect) {
+        let k = src.width / vsize.width
+        for (layer, r) in zip(mirror.layers, rects) {
+            let top = src.minY / vsize.height, h = src.height / vsize.height
+            layer.contentsRect = CGRect(x: (src.minX + r.minX * k) / vsize.width, y: contentsYFromTop ? top : 1 - top - h,
+                                        width: r.width * k / vsize.width, height: h)
+        }
+    }
+    // Display reconfiguration (ours, or macOS reshuffling) can leave a mirror window off its screen.
+    // Recompute from CGDisplayBounds (always fresh; NSScreen frames can be stale) in Cocoa coordinates.
+    func realign() {
+        let mainH = CGDisplayBounds(CGMainDisplayID()).height
+        for (w, id) in zip(windows, windowDisplays) {
+            let b = CGDisplayBounds(id)
+            let f = CGRect(x: b.minX, y: mainH - b.maxY, width: b.width, height: b.height)
+            if w.frame != f { w.setFrame(f, display: true) }
+        }
+    }
+    var captureStartedAt: TimeInterval?
+    var wantsCapture = false
+    var shuttingDown = false
+    func tick() {
+        guard !shuttingDown else { return }
+        let canvas = CGDisplayBounds(vd.displayID)
+        let list = CGWindowListCopyWindowInfo(.excludeDesktopElements, kCGNullWindowID) as? [[String: Any]] ?? []
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let src = missionControlOpen(in: list) ? nil : gameRectOnVirtual(in: list, on: canvas, frontPID: frontPID)
+        rescueStrayWindows(in: list, on: canvas)
+        wantsCapture = src != nil
+        if wantsCapture, let started = captureStartedAt {
+            let now = ProcessInfo.processInfo.systemUptime
+            if !mirror.deliveredFirstFrame && now - started > 3 {
+                fail("capture started but never delivered a game-display frame")
+            }
+            if active, mirror.hasFrame, let last = mirror.lastDelivery, now - last > 3 {
+                fail("capture stalled; releasing the virtual display")
+            }
+        }
+        // Mission Control shrinks WoW to a thumbnail; only take the game area from the real window, so leaving
+        // maps the cursor through the last true one.
+        if let src, src != source { source = src; applyCrop(src) }
+        if wantsCapture && mirror.hasFrame { realign() }
+        setVisible(wantsCapture && mirror.hasFrame)
+        guardCursor()
+        reconcileCapture()
+    }
+
+    func setVisible(_ now: Bool) {
+        guard now != active else { return }
+        // Keep the cursor where it appears: map it through the mirror in whichever direction we switch.
+        if let p = CGEvent(source: nil)?.location, let q = mapCursor(p, toVirtual: now) { CGWarpMouseCursorPosition(q) }
+        active = now
+        windows.forEach { now ? $0.orderFrontRegardless() : $0.orderOut(nil) }
+        onVisibilityChanged?()
+    }
+
 }
 
 // The virtual display is invisible: while mirroring keep the cursor on it, otherwise keep it off it.
@@ -561,79 +579,319 @@ func layerY(forCanvasY y: CGFloat, source: CGRect, canvas: CGRect, windowHeight:
     let scale = windowHeight / source.height
     return windowHeight - (y - canvas.minY - source.minY) * scale
 }
-func updateLocalCursor(at virtualPoint: CGPoint, on canvas: CGRect) {
-    guard let source, active, !cursorLayers.isEmpty else {
-        for layer in cursorLayers where !layer.isHidden { layer.isHidden = true }
-        return
-    }
-    let k = source.width / vsize.width
-    for (i, layer) in cursorLayers.enumerated() {
-        let slice = rects[i]
-        let shownWidth = slice.width * k
-        let shownMinX = source.minX + slice.minX * k
-        let sliceX = virtualPoint.x - canvas.minX - shownMinX
-        guard sliceX >= 0, sliceX < shownWidth else {
-            if !layer.isHidden { layer.isHidden = true }
-            continue
+extension Span {
+    func updateLocalCursor(at virtualPoint: CGPoint, on canvas: CGRect) {
+        guard let source, active, !cursorLayers.isEmpty else {
+            for layer in cursorLayers where !layer.isHidden { layer.isHidden = true }
+            return
         }
-        let size = windows[i].frame.size
-        let point = CGPoint(x: sliceX * size.width / shownWidth,
-                            y: layerY(forCanvasY: virtualPoint.y, source: source, canvas: canvas, windowHeight: size.height))
-        let height = cursorHeightInCanvasPoints * size.height / source.height
-        let bounds = CGRect(x: 0, y: 0, width: arrowSize.width * height / arrowSize.height, height: height)
-        if layer.bounds != bounds { layer.bounds = bounds }
-        if layer.position != point { layer.position = point }
-        if layer.isHidden { layer.isHidden = false }
+        let k = source.width / vsize.width
+        for (i, layer) in cursorLayers.enumerated() {
+            let slice = rects[i]
+            let shownWidth = slice.width * k
+            let shownMinX = source.minX + slice.minX * k
+            let sliceX = virtualPoint.x - canvas.minX - shownMinX
+            guard sliceX >= 0, sliceX < shownWidth else {
+                if !layer.isHidden { layer.isHidden = true }
+                continue
+            }
+            let size = windows[i].frame.size
+            let point = CGPoint(x: sliceX * size.width / shownWidth,
+                                y: layerY(forCanvasY: virtualPoint.y, source: source, canvas: canvas, windowHeight: size.height))
+            let height = cursorHeightInCanvasPoints * size.height / source.height
+            let bounds = CGRect(x: 0, y: 0, width: arrowSize.width * height / arrowSize.height, height: height)
+            if layer.bounds != bounds { layer.bounds = bounds }
+            if layer.position != point { layer.position = point }
+            if layer.isHidden { layer.isHidden = false }
+        }
+    }
+    func guardCursor() {
+        // Event locations, display bounds, and warps all use Quartz global coordinates.
+        guard !shuttingDown, let p = CGEvent(source: nil)?.location else { return }
+        let vb = CGDisplayBounds(vd.displayID)
+        var c = p
+        if active, let source {
+            let game = source.offsetBy(dx: vb.minX, dy: vb.minY)
+            // If the pointer crosses onto a physical panel, map it back to the matching point
+            // instead of jumping straight to the far edge of the game.
+            let target = vb.contains(p) ? p : mapCursor(p, toVirtual: true) ?? p
+            c = clamp(target, to: game)
+        }
+        else if vb.contains(p) {
+            // The physical screen touching the virtual one. The canvas sits to the LEFT of every
+            // physical screen, so that is the leftmost one - not the one with the largest maxX.
+            let edge = saved[0].2
+            c = clamp(p, to: edge, allowRightEdge: true)  // preserve the Lan Mouse hand-off edge
+        }
+        if c != p { CGWarpMouseCursorPosition(c) }
+        updateLocalCursor(at: c, on: vb)
+    }
+    func makeStream(_ display: SCDisplay) throws -> SCStream {
+        let cfg = SCStreamConfiguration()
+        cfg.width = Int(vsize.width) * scale; cfg.height = Int(vsize.height) * scale
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(refreshRate))
+        // Leave buffers available while the compositor is still displaying a previous IOSurface.
+        cfg.queueDepth = 3
+        cfg.showsCursor = false
+        let s = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: cfg, delegate: mirror)
+        try s.addStreamOutput(mirror, type: .screen, sampleHandlerQueue: .main)
+        return s
+    }
+
+    func start() {
+        preparation = Task { @MainActor in
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            guard !shuttingDown else { return }
+            guard placeVirtual() else { fail("could not place virtual display") }
+            print("wow-span: virtual display \"WoW Span\" \(Int(vsize.width))x\(Int(vsize.height)) is live.")
+            mirror.onFirstFrame = { [weak self] in
+                guard let self, self.wantsCapture else { return }
+                self.realign()
+                self.setVisible(true)
+                self.guardCursor()
+            }
+            cursorMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged]) {
+                [weak self] _ in self?.guardCursor()
+            }
+            focusObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+            ) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
+            let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.tick() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            tickTimer = timer
+            tick()
+        }
+    }
+
+    // Only one start/stop may be in flight. Focus can change again while ScreenCaptureKit is
+    // answering; re-read the latest intent after each transition rather than queueing old ones.
+    func reconcileCapture() {
+        guard captureTask == nil, wantsCapture != (stream != nil) else { return }
+        captureTask = Task { @MainActor in
+            if let s = stream {
+                mirror.reset()
+                captureStartedAt = nil
+                do {
+                    try await s.stopCapture()
+                    print("wow-span: capture paused")
+                } catch {
+                    if !shuttingDown { fail("could not pause capture: \(error)") }
+                }
+                stream = nil
+            } else {
+                do {
+                    if display == nil {
+                        for _ in 0..<20 where wantsCapture {
+                            display = try await SCShareableContent.current.displays.first { $0.displayID == vd.displayID }
+                            if display != nil { break }
+                            try await Task.sleep(for: .milliseconds(250))
+                        }
+                    }
+                    if wantsCapture {
+                        guard let display else { fail("virtual display never appeared") }
+                        let s = try makeStream(display)
+                        stream = s
+                        mirror.currentStream = s
+                        try await s.startCapture()
+                        captureStartedAt = ProcessInfo.processInfo.systemUptime
+                    }
+                } catch {
+                    mirror.reset()
+                    stream = nil
+                    if wantsCapture { fail("capture failed: \(error)") }
+                }
+            }
+            captureTask = nil
+            reconcileCapture()
+        }
+    }
+
+    func stop() async {
+        shuttingDown = true
+        preparation?.cancel()
+        tickTimer?.invalidate()
+        if let cursorMonitor { NSEvent.removeMonitor(cursorMonitor) }
+        if let focusObserver { NSWorkspace.shared.notificationCenter.removeObserver(focusObserver) }
+        setVisible(false)
+        wantsCapture = false
+        mirror.onFirstFrame = nil
+        if let pending = captureTask { await pending.value }
+        reconcileCapture()
+        if let pending = captureTask { await pending.value }
+        display = nil
+        vd = nil
+        print("wow-span: virtual display released")
     }
 }
-func guardCursor() {
-    // Event locations, display bounds, and warps all use Quartz global coordinates.
-    guard let p = CGEvent(source: nil)?.location else { return }
-    let vb = CGDisplayBounds(vd.displayID)
-    var c = p
-    if active, let source {
-        let game = source.offsetBy(dx: vb.minX, dy: vb.minY)
-        // If the pointer crosses onto a physical panel, map it back to the matching point
-        // instead of jumping straight to the far edge of the game.
-        let target = vb.contains(p) ? p : mapCursor(p, toVirtual: true) ?? p
-        c = clamp(target, to: game)
+
+@MainActor final class SpanApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let prefs = SpanPreferences()
+    private var item: NSStatusItem?
+    private let menu = NSMenu()
+    private var enabledItem: NSMenuItem!
+    private var span: Span?
+    private var stopping = false
+    private var terminating = false
+    private var permissionsTimer: Timer?
+    private var onboarding: (NSWindow, OnboardingActions, (Bool, Bool, Bool) -> Void)?
+    private var screen = false
+    private var access = false
+    private var reportedMissing = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        enabledItem = add("Enabled", #selector(toggleEnabled))
+        _ = add("Open WowSpan Control", #selector(openControl))
+        menu.addItem(.separator())
+        _ = add("Permissions…", #selector(showPermissions))
+        _ = add("Reveal WowSpan.app in Finder", #selector(revealApp))
+        _ = add("Reveal run.log in Finder", #selector(revealLog))
+        menu.addItem(.separator())
+        _ = add("Quit WowSpan", #selector(quit))
+        menu.delegate = self
+        let events = DistributedNotificationCenter.default()
+        events.addObserver(self, selector: #selector(preferencesChanged(_:)), name: SpanPreferences.changed, object: nil)
+        events.addObserver(self, selector: #selector(openPermissionsRequested(_:)), name: SpanPreferences.openPermissions, object: nil)
+        refresh()
     }
-    else if vb.contains(p) {
-        // The physical screen touching the virtual one. The canvas sits to the LEFT of every
-        // physical screen, so that is the leftmost one - not the one with the largest maxX.
-        let edge = saved.map(\.2).min { $0.minX < $1.minX }!
-        c = clamp(p, to: edge, allowRightEdge: true)  // preserve the Lan Mouse hand-off edge
+
+    private func add(_ title: String, _ action: Selector) -> NSMenuItem {
+        let entry = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+        entry.target = self
+        return entry
     }
-    if c != p { CGWarpMouseCursorPosition(c) }
-    updateLocalCursor(at: c, on: vb)
+
+    func menuWillOpen(_ menu: NSMenu) { refresh() }
+
+    @objc private func preferencesChanged(_ note: Notification) {
+        prefs.defaults.synchronize()
+        refresh()
+    }
+
+    @objc private func openPermissionsRequested(_ note: Notification) { showPermissions() }
+    @objc private func toggleEnabled() { prefs.setEnabled(!prefs.enabled); refresh() }
+
+    @objc private func openControl() {
+        NSWorkspace.shared.open(Bundle.main.bundleURL.deletingLastPathComponent()
+            .appendingPathComponent("WowSpan Control.app", isDirectory: true))
+    }
+
+    @objc private func showPermissions() {
+        screen = hasScreenRecording()
+        access = hasAccessibility()
+        if screen && access {
+            // macOS exposes one System Settings window. Open the panes in sequence.
+            NSWorkspace.shared.open(URL(string: settingsURLs[0])!, configuration: .init()) { _, _ in
+                DispatchQueue.main.async { NSWorkspace.shared.open(URL(string: settingsURLs[1])!) }
+            }
+        } else {
+            if onboarding == nil { onboarding = makeOnboarding() }
+            if let (window, _, _) = onboarding {
+                NSApp.activate()
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
+        refresh()
+    }
+
+    @objc private func revealApp() { NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL]) }
+    @objc private func revealLog() {
+        let log = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("run.log")
+        if FileManager.default.fileExists(atPath: log.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([log])
+        } else {
+            let alert = NSAlert()
+            alert.messageText = "No run.log yet"
+            alert.informativeText = "The watcher creates run.log when it launches WowSpan."
+            alert.runModal()
+        }
+    }
+    @objc private func quit() { NSApp.terminate(nil) }
+
+    private func refresh() {
+        let enabled = prefs.enabled
+        screen = hasScreenRecording()
+        access = hasAccessibility()
+        let ready = screen && access
+        onboarding?.2(screen, access, enabled)
+        if enabled && !ready && !reportedMissing {
+            print("wow-span: missing permissions (Screen Recording: \(screen), Accessibility: \(access)); open Permissions to finish setup")
+        }
+        reportedMissing = enabled && !ready
+        let needsTimer = (enabled || onboarding?.0.isVisible == true) && !ready
+        if needsTimer && permissionsTimer == nil {
+            let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            }
+            timer.tolerance = 0.25
+            RunLoop.main.add(timer, forMode: .common)
+            permissionsTimer = timer
+        } else if !needsTimer {
+            permissionsTimer?.invalidate()
+            permissionsTimer = nil
+        }
+
+        updateMenu()
+        if enabled && ready && span == nil && !stopping && !terminating {
+            let newSpan = Span()
+            span = newSpan
+            newSpan.onVisibilityChanged = { [weak self] in self?.updateMenu() }
+            newSpan.start()
+        } else if (!enabled || !ready) && span != nil {
+            stopSpan()
+        }
+    }
+
+    private func updateMenu() {
+        if !prefs.showsMenuBar {
+            if let item { NSStatusBar.system.removeStatusItem(item) }
+            item = nil
+            return
+        }
+        if item == nil {
+            item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            item?.menu = menu
+        }
+        let enabled = prefs.enabled
+        enabledItem.state = enabled ? .on : .off
+        if enabled && (!screen || !access) {
+            item?.button?.attributedTitle = NSAttributedString(string: "⚠ WoW Span")
+            item?.button?.toolTip = "WowSpan needs permissions"
+        } else if !enabled {
+            item?.button?.attributedTitle = NSAttributedString(string: "WoW Span Off", attributes: [.foregroundColor: NSColor.secondaryLabelColor])
+            item?.button?.toolTip = "WowSpan is disabled"
+        } else {
+            let active = span?.active == true
+            item?.button?.attributedTitle = NSAttributedString(string: "WoW Span")
+            item?.button?.toolTip = active ? "WowSpan is mirroring" : "WowSpan is waiting for WoW"
+        }
+    }
+
+    private func stopSpan() {
+        guard let span, !stopping else { return }
+        stopping = true
+        Task { @MainActor in
+            await span.stop()
+            self.span = nil
+            stopping = false
+            if terminating { NSApp.reply(toApplicationShouldTerminate: true) }
+            else { refresh() }
+        }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        terminating = true
+        guard span != nil else { return .terminateNow }
+        stopSpan()
+        return .terminateLater
+    }
 }
-NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged]) { _ in guardCursor() }
-Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in guardCursor() }  // backstop if events are missed
 
-var stream: SCStream?
-Task { do {
-    try await Task.sleep(for: .seconds(1))
-    guard placeVirtual() else { fail("could not place virtual display") }
-    var display: SCDisplay?
-    for _ in 0..<20 {
-        display = try await SCShareableContent.current.displays.first { $0.displayID == vd.displayID }
-        if display != nil { break }
-        try await Task.sleep(for: .milliseconds(250))
-    }
-    guard let display else { fail("virtual display never appeared") }
-    let cfg = SCStreamConfiguration()
-    cfg.width = Int(vsize.width) * scale; cfg.height = Int(vsize.height) * scale
-    cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(refreshRate))
-    // Leave buffers available while the compositor is still displaying a previous IOSurface.
-    cfg.queueDepth = 3
-    // WoW draws its own cursor into the picture (HardwareCursor 0, set by wow-span-watch.sh): macOS's cursor
-    // on the virtual display is a plain arrow, and after mouselook it would show on top of WoW's.
-    cfg.showsCursor = false
-    let s = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: cfg, delegate: mirror)
-    try s.addStreamOutput(mirror, type: .screen, sampleHandlerQueue: .main)
-    try await s.startCapture()
-    stream = s
-    captureStartedAt = ProcessInfo.processInfo.systemUptime
-} catch { fail("capture failed: \(error)") } }
-
-app.run()
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    let delegate = SpanApp()
+    app.setActivationPolicy(.accessory)
+    app.delegate = delegate
+    withExtendedLifetime(delegate) { app.run() }
+}

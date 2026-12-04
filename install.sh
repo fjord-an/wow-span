@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Build wow-span and install a LaunchAgent that runs it whenever World of Warcraft is running.
+# Build WowSpan and install the watcher that runs the helper while Offhand is on.
 set -e
 dir=${0:A:h}
 "$dir/build.sh"
@@ -17,4 +17,5 @@ PLIST
 launchctl bootout gui/$(id -u)/com.scottlandes.wow-span 2>/dev/null || true
 launchctl bootstrap gui/$(id -u) $plist
 echo "Installed. Allow $dir/WowSpan.app in Screen & System Audio Recording and Accessibility in System Settings."
+echo "Open $dir/WowSpan Control.app or use the WoW Span menu bar item to manage the helper."
 echo "The watcher keeps running; after a startup failure, the next WoW launch tries the helper again. See $dir/run.log."

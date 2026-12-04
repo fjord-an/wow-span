@@ -13,7 +13,8 @@ displays" mode. wow-span works around both without touching the game:
    title bar, drawing the cursor locally so it tracks your pointer, and stepping aside for Cmd-Tab
    and Mission Control.
 
-It starts automatically when WoW launches (including from Battle.net) and stops when WoW quits.
+The watcher keeps the helper available while Offhand is on. WoW Span can be ready before the
+game starts, but screen capture runs only while the game is in front and the mirror can be shown.
 
 > Uses the private `CGVirtualDisplay` API (the same one DeskPad and BetterDisplay use), so a macOS
 > update could break it. It never modifies or injects into the WoW client — it only captures the
@@ -40,6 +41,19 @@ Or download a release build, unzip it, and run `install.sh` from inside it.
 
 Then grant the two permissions (see [Permissions](#permissions) below) and launch WoW.
 
+## Controls
+
+Use **WoW Span** in the menu bar or open **WowSpan Control.app** from the install folder. Both
+control the same **Enabled** setting. In the Control app, uncheck **Show in menu bar** if you
+prefer to use only the window. Both choices survive a restart. If the mirror covers the menu bar
+while you play, Cmd-Tab away from WoW to use the controls.
+
+Turning **Enabled** off stops capture, hides the mirror and removes the **WoW Span** display.
+The helper stays available so you can turn it on again. Re-enable it before launching WoW for a
+spanned session; removing the display during play may move the game to a physical screen.
+Quitting **WowSpan Control** does not turn the helper off. **Quit WowSpan** exits the helper, but
+the watcher restarts it while Offhand is on.
+
 ## Permissions
 
 wow-span needs two macOS permissions:
@@ -54,27 +68,17 @@ Grant them in **System Settings → Privacy & Security**, adding `~/wow-span/Wow
 
 ### The setup window
 
-If a permission is missing, wow-span opens a small **setup window** that explains what it needs
-and has a button for each of the two settings panes:
+If a permission is missing, the menu bar item shows a warning. Choose **Permissions…** in the
+menu or in **WowSpan Control** to open the setup window and jump to the relevant settings pane.
 
-```
-wow-span: macOS has not granted Accessibility; showing the setup window.
-```
-
-The window shows the live status of each permission and **starts the canvas by itself** as soon as
-both are granted — no relaunch, no second step. It also offers *Reveal WowSpan.app in Finder*, for
-the case where macOS has not put the app in the Accessibility list yet.
+The window shows the live status of each permission. With **Enabled** on, the canvas starts when
+both grants are visible to the helper. If macOS asks to restart the app after granting Screen
+Recording, do that first. Use **Reveal WowSpan.app in Finder** if the app is missing from the
+Accessibility list; add **WowSpan.app**, not **WowSpan Control.app**.
 
 **macOS only asks an app once per permission, and it remembers a refusal**, so there may be no
 prompt to click: that is why the window exists, and why it points at the settings panes instead.
-The helper never raises a dialog of its own, and the watcher retries at most once a minute, so
-there is no way to end up in a loop of dialogs.
-
-To ask for the permissions and open the settings panes by hand:
-
-```sh
-open -a ~/wow-span/WowSpan.app --args --grant
-```
+The helper checks permissions without prompting when the watcher starts it.
 
 ### "It was enabled, why does it say it is not?"
 
@@ -152,9 +156,8 @@ edge of your screens, where it belongs.
 
 If you do not use such a tool, the side the canvas sits on makes no difference to you.
 
-**Known issue:** Lan Mouse does not work on this machine at the moment, whatever window is in
-front — so this is not a wow-span placement problem. Whether the virtual canvas is involved is
-not known yet. Left alone for now.
+**Lan Mouse:** the pointer hand-off can be blocked while WoW is in front and the pointer is
+confined to the game area. Cmd-Tab out of WoW to hand off to the other machine.
 
 ## One helper, one canvas
 
@@ -166,7 +169,8 @@ holds an exclusive lock for its lifetime, so a second copy exits immediately ins
 
 **Screens and windows**
 
-- **Screens look wrong / stuck:** Cmd-Tab out of WoW, or quit WoW (wow-span stops with it).
+- **Screens look wrong / stuck:** Cmd-Tab out of WoW to pause capture, or turn off **Enabled** to
+  remove the virtual display.
 - **Monitors left mirrored after a crash:** run `./unmirror`.
 - **WoW opened on one screen:** it launched before the virtual display was ready — relaunch it.
 - **WoW froze ~30 s after launch, every time:** WoW saved a window bigger than WoW Span, so it
