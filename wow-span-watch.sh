@@ -47,6 +47,7 @@ wtf=""
 game_dir=""
 attempted=0
 last_wow_pid=""
+retry_at=0
 log="$dir/run.log"
 resolve_game_dir() {
   local pid=$1
@@ -68,14 +69,19 @@ while true; do
     attempted=0
   fi
   last_wow_pid=$pid
+  now=$EPOCHSECONDS
 
   if resolve_game_dir "$pid"; then
     if offhand_on; then
       if helper; then
         attempted=1
         if [[ -z $pid && -f $wtf/Config.wtf ]]; then pin_window; fi
-      elif (( ! attempted )); then
+      elif (( ! attempted )) || (( now >= retry_at )); then
+        # The helper failed. Try again, but slowly: the helper never asks for a permission by
+        # itself, so a slow retry cannot turn into a dialog loop - and it means granting the
+        # permission in System Settings is enough to get it running, with no manual restart.
         attempted=1
+        retry_at=$(( now + 60 ))
         # LaunchServices starts a separate process; redirect its output, not just open's.
         # 1x, not 2x: the mirror is what the eye judges, and 1x captures a quarter of the pixels,
         # which keeps the pointer responsive. Add --retina for a sharper picture on a 4K panel.
@@ -87,6 +93,7 @@ while true; do
         pkill -f 'WowSpan\.app/Contents/MacOS/wow-span' 2>/dev/null || true
       fi
       attempted=0
+      retry_at=0
       if [[ -z $pid && -f $wtf/Config.wtf ]]; then pin_window; fi
     fi
   fi

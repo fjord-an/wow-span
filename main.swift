@@ -77,13 +77,177 @@ func fail(_ message: String) -> Never {
     exit(1)
 }
 
+// The two permissions, and how to get them.
+//
+// macOS keys a permission to the CODE SIGNATURE, not to the path, so an ad-hoc signed binary that
+// is rebuilt becomes a different app as far as macOS is concerned - the old entry still shows as
+// enabled and the new binary is rejected. build.sh pins the designated requirement to the bundle
+// identifier so the grant survives rebuilds.
+//
+// macOS asks each app ONCE for each permission. If the user says no - or the dialog is missed -
+// macOS remembers the answer and never asks again, so the app has to be able to explain itself
+// and point at the right settings pane. That is what the onboarding window below is for.
+//
+// --grant raises the standard macOS prompts and opens the matching System Settings panes, the
+// same way any other Mac app does it. It is the ONLY code path that asks for anything, and the
+// watcher never uses it, so there is no way to end up in a dialog loop.
+func hasAccessibility() -> Bool { AXIsProcessTrusted() }
+func hasScreenRecording() -> Bool { CGPreflightScreenCaptureAccess() }
+func missingPermissions() -> [String] {
+    [
+        hasAccessibility() ? nil : "Accessibility",
+        hasScreenRecording() ? nil : "Screen & System Audio Recording"
+    ].compactMap { $0 }
+}
+let settingsURLs = [
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+]
+
+if CommandLine.arguments.contains("--grant") {
+    print("wow-span: asking macOS for the permissions this app needs...")
+    _ = CGRequestScreenCaptureAccess()
+    _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary)
+    for url in settingsURLs { NSWorkspace.shared.open(URL(string: url)!) }
+    print("wow-span: System Settings is open. Turn on WowSpan under both lists, then quit and reopen the app.")
+    print("wow-span: the grant sticks across rebuilds, so this is only needed once.")
+    exit(0)
+}
+
+// A small window that walks the user through the two permissions.
+//
+// macOS only ever asks an app once per permission, and it remembers a refusal, so there is no
+// prompt to fall back on: the app has to say what it needs and open the right pane. The window
+// keeps itself up while the user is in System Settings and starts the helper by itself the
+// moment both permissions are granted - no relaunch, no manual step.
+final class OnboardingActions: NSObject {
+    var openScreenRecording: () -> Void = {}
+    var openAccessibility: () -> Void = {}
+    var revealApp: () -> Void = {}
+    @objc func screenRecording() { openScreenRecording() }
+    @objc func accessibility() { openAccessibility() }
+    @objc func reveal() { revealApp() }
+}
+
+final class OnboardingDelegate: NSObject, NSWindowDelegate {
+    var closed = false
+    func windowWillClose(_ notification: Notification) { closed = true }
+}
+
+func runOnboarding() -> Bool {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.regular)
+    app.activate(ignoringOtherApps: true)
+
+    let size = NSSize(width: 560, height: 330)
+    let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                          styleMask: [.titled, .closable],
+                          backing: .buffered, defer: false)
+    window.title = "WowSpan — permissions"
+    window.isReleasedWhenClosed = false
+    let delegate = OnboardingDelegate()
+    window.delegate = delegate
+    let content = NSView(frame: NSRect(origin: .zero, size: size))
+    window.contentView = content
+
+    func label(_ text: String, _ frame: NSRect, size: CGFloat = 13, bold: Bool = false) -> NSTextField {
+        let field = NSTextField(labelWithString: text)
+        field.frame = frame
+        field.isBezeled = false
+        field.isEditable = false
+        field.drawsBackground = false
+        field.font = bold ? NSFont.boldSystemFont(ofSize: size) : NSFont.systemFont(ofSize: size)
+        field.lineBreakMode = .byWordWrapping
+        field.maximumNumberOfLines = 3
+        return field
+    }
+
+    let title = label("WowSpan needs two permissions", NSRect(x: 20, y: 286, width: 520, height: 20), size: 15, bold: true)
+    content.addSubview(title)
+    let intro = label("It mirrors your game onto both screens, so macOS has to allow it to record the screen and to move the game window. macOS only asks an app once, so if no prompt appears, turn them on below.",
+                      NSRect(x: 20, y: 214, width: 520, height: 62))
+    content.addSubview(intro)
+
+    let actions = OnboardingActions()
+    func button(_ title: String, _ frame: NSRect, _ action: Selector) -> NSButton {
+        let b = NSButton(title: title, target: actions, action: action)
+        b.frame = frame
+        b.bezelStyle = .rounded
+        return b
+    }
+
+    let screenLabel = label("Screen Recording", NSRect(x: 20, y: 166, width: 200, height: 18), size: 13, bold: true)
+    let screenStatus = label("", NSRect(x: 210, y: 166, width: 200, height: 18))
+    let screenButton = button("Open Screen Recording settings", NSRect(x: 400, y: 162, width: 160, height: 24), #selector(OnboardingActions.screenRecording))
+    content.addSubview(screenLabel); content.addSubview(screenStatus); content.addSubview(screenButton)
+
+    let accessLabel = label("Accessibility", NSRect(x: 20, y: 126, width: 200, height: 18), size: 13, bold: true)
+    let accessStatus = label("", NSRect(x: 210, y: 126, width: 200, height: 18))
+    let accessButton = button("Open Accessibility settings", NSRect(x: 400, y: 122, width: 160, height: 24), #selector(OnboardingActions.accessibility))
+    content.addSubview(accessLabel); content.addSubview(accessStatus); content.addSubview(accessButton)
+
+    let revealButton = button("Reveal WowSpan.app in Finder", NSRect(x: 20, y: 88, width: 210, height: 24), #selector(OnboardingActions.reveal))
+    content.addSubview(revealButton)
+    let revealNote = label("If WowSpan is missing from the Accessibility list, press + there and add this app.",
+                           NSRect(x: 240, y: 88, width: 300, height: 36))
+    content.addSubview(revealNote)
+
+    let status = label("", NSRect(x: 20, y: 44, width: 520, height: 34), size: 12)
+    content.addSubview(status)
+    let quitButton = NSButton(title: "Quit", target: NSApp, action: #selector(NSApplication.terminate(_:)))
+    quitButton.frame = NSRect(x: 480, y: 10, width: 80, height: 24)
+    quitButton.bezelStyle = .rounded
+    content.addSubview(quitButton)
+
+    actions.openScreenRecording = { NSWorkspace.shared.open(URL(string: settingsURLs[0])!) }
+    actions.openAccessibility = { NSWorkspace.shared.open(URL(string: settingsURLs[1])!) }
+    actions.revealApp = {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: Bundle.main.bundlePath)])
+    }
+
+    window.makeKeyAndOrderFront(nil)
+    // Raise the standard prompts once. macOS shows them at most once per app, so this can never
+    // become a dialog loop - and if the user already answered, the window explains the rest.
+    _ = CGRequestScreenCaptureAccess()
+    _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary)
+
+    var granted = false
+    var timer: Timer?
+    timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+        let screen = hasScreenRecording()
+        let access = hasAccessibility()
+        screenStatus.stringValue = screen ? "granted" : "not granted"
+        screenStatus.textColor = screen ? .systemGreen : .systemRed
+        accessStatus.stringValue = access ? "granted" : "not granted"
+        accessStatus.textColor = access ? .systemGreen : .systemRed
+        if screen && access {
+            granted = true
+            status.stringValue = "All set — starting the canvas now."
+            timer?.invalidate()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                window.orderOut(nil)
+                app.setActivationPolicy(.accessory)
+            }
+        } else {
+            status.stringValue = "Turn on what is missing above. This window updates itself, and wow-span starts as soon as both are granted."
+        }
+    }
+    timer?.tolerance = 0.25
+
+    while !granted && !delegate.closed {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+    }
+    return granted
+}
+
 // Check both before creating the display. An unusable canvas must not attract WoW's window.
-let missing = [
-    AXIsProcessTrusted() ? nil : "Accessibility",
-    CGPreflightScreenCaptureAccess() ? nil : "Screen & System Audio Recording"
-].compactMap { $0 }
+let missing = missingPermissions()
 if !missing.isEmpty {
-    fail("macOS did not authorize this build for \(missing.joined(separator: " and ")). Check WowSpan in System Settings > Privacy & Security.")
+    print("wow-span: macOS has not granted " + missing.joined(separator: " and ") + "; showing the setup window.")
+    if !runOnboarding() {
+        print("wow-span: setup was not completed; quitting.")
+        exit(1)
+    }
 }
 
 let app = NSApplication.shared

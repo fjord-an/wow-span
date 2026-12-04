@@ -25,6 +25,10 @@ It starts automatically when WoW launches (including from Battle.net) and stops 
 - Xcode or the Command Line Tools (`xcode-select --install`) for `swiftc`
 - Offhand installed in WoW
 
+**You do not need BetterDisplay, DeskPad or any other virtual-display tool.** wow-span creates the
+virtual display itself, by calling the same private `CGVirtualDisplay` API those apps wrap. It
+also does its own mirroring, so there is nothing else to install or keep running.
+
 ## Install
 
 ```sh
@@ -48,20 +52,28 @@ wow-span needs two macOS permissions:
 Grant them in **System Settings → Privacy & Security**, adding `~/wow-span/WowSpan.app` to
 **Screen & System Audio Recording** and to **Accessibility**.
 
-**The helper never asks for them.** macOS re-shows a permission dialog every time an untrusted app
-requests one, and the LaunchAgent restarts the helper whenever it exits — so a prompt inside the
-helper becomes a dialog loop you cannot escape. Instead the helper only *checks*, and if something
-is missing it writes one line to `run.log` and exits:
+### The setup window
+
+If a permission is missing, wow-span opens a small **setup window** that explains what it needs
+and has a button for each of the two settings panes:
 
 ```
-wow-span: macOS did not authorize this build for Screen & System Audio Recording.
+wow-span: macOS has not granted Accessibility; showing the setup window.
 ```
 
-The watcher then keeps polling but does **not** relaunch the helper until the next WoW session, so
-there is no loop. After you fix the permission, retry without waiting for a restart:
+The window shows the live status of each permission and **starts the canvas by itself** as soon as
+both are granted — no relaunch, no second step. It also offers *Reveal WowSpan.app in Finder*, for
+the case where macOS has not put the app in the Accessibility list yet.
+
+**macOS only asks an app once per permission, and it remembers a refusal**, so there may be no
+prompt to click: that is why the window exists, and why it points at the settings panes instead.
+The helper never raises a dialog of its own, and the watcher retries at most once a minute, so
+there is no way to end up in a loop of dialogs.
+
+To ask for the permissions and open the settings panes by hand:
 
 ```sh
-launchctl kickstart -k "gui/$(id -u)/com.scottlandes.wow-span"
+open -a ~/wow-span/WowSpan.app --args --grant
 ```
 
 ### "It was enabled, why does it say it is not?"
@@ -71,25 +83,24 @@ gets a designated requirement of `cdhash H<hash of that exact binary>`, so **eve
 different app** as far as macOS is concerned: the old entry still shows as enabled, but the new
 binary is rejected.
 
-After rebuilding, remove the stale `WowSpan.app` entry and re-add the current one:
+`build.sh` avoids this by signing with an explicit designated requirement of
+`identifier "com.scottlandes.wow-span"`, which is identical in every build — so **the grant
+survives rebuilds** and you only set it up once. `build.sh` prints the requirement it used:
+
+```sh
+codesign -d -r- ~/wow-span/WowSpan.app
+# designated => identifier "com.scottlandes.wow-span"
+```
+
+If you build with a real certificate instead ("Apple Development" or "Developer ID Application"),
+`build.sh` uses that, and the requirement identifies the signer instead of the name.
+
+If a grant still does not apply — for example after changing the bundle identifier — remove the
+stale `WowSpan.app` entry and re-add the current one:
 
 1. **Screen & System Audio Recording** → select `WowSpan.app` → **–** → **+** → add
    `~/wow-span/WowSpan.app` again.
 2. **Accessibility** → the same.
-
-Two ways to avoid this entirely:
-
-- **Use the same signing identity for every build.** `build.sh` uses an "Apple Development" or
-  "Developer ID Application" certificate if one is installed, and the grant then survives rebuilds.
-- **Pin the designated requirement to the bundle identifier.** An ad-hoc signature with an explicit
-  requirement of `identifier "com.scottlandes.wow-span"` is identical in every build, so the grant
-  keeps applying. It identifies the app by name rather than by signer, so use it only if you are
-  comfortable with that on your machine. `build.sh` prints the requirement it used:
-
-  ```sh
-  codesign -d -r- ~/wow-span/WowSpan.app
-  # designated => identifier "com.scottlandes.wow-span"
-  ```
 
 ## Set up WoW and Offhand (once)
 
