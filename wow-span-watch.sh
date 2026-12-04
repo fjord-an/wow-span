@@ -67,12 +67,29 @@ resolve_game_dir() {
     game_dir=$(ps -o command= -p $pid | sed -E 's|^(.*)/World of Warcraft\.app/.*|\1|')
   elif [[ -z $game_dir ]]; then
     # Pick the install that actually has a WTF/Account tree (several sibling dirs exist).
-    for candidate in "$HOME"/Games/World\ of\ Warcraft/*/; do
-      if [[ -d ${candidate}WTF/Account ]]; then game_dir=${candidate%/}; break; fi
+    # The client bundle can live anywhere: Battle.net installs to /Applications by default.
+    local root
+    for root in ${(f)"$(game_roots)"}; do
+      if [[ -d ${root%/}/WTF/Account ]]; then game_dir=${root%/}; break; fi
     done
   fi
   [[ -n $game_dir && -d $game_dir/WTF ]] || return 1
   wtf="$game_dir/WTF"
+}
+# The WTF folder sits next to the client bundle: <root>/World of Warcraft.app and <root>/WTF.
+# Ask Spotlight first so any install location works, then cover the usual places.
+game_roots() {
+  local -a roots
+  local app
+  for app in $(mdfind "kMDItemFSName == 'World of Warcraft.app'" 2>/dev/null | head -10); do
+    roots+=("${app:h}")
+  done
+  for app in "$HOME"/Games/World\ of\ Warcraft/*/World\ of\ Warcraft.app \
+             /Applications/World\ of\ Warcraft.app \
+             "$HOME"/Applications/World\ of\ Warcraft.app; do
+    roots+=("${app:h}")
+  done
+  print -rl -- $roots
 }
 
 while true; do

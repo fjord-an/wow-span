@@ -39,6 +39,19 @@ git clone https://github.com/fjord-an/wow-span.git ~/wow-span
 
 Or download a release build, unzip it, and run `install.sh` from inside it.
 
+Keep the extracted folder in one writable place, such as `~/wow-span`. The helper, the watcher
+and the control app share state in that folder, so moving or deleting it while the game is
+running breaks the setup.
+
+**A downloaded app is quarantined by macOS**, which stops it from opening at all. Clear it once:
+
+```sh
+xattr -dr com.apple.quarantine ~/wow-span
+```
+
+The release archive already contains the signed apps, so `install.sh` needs neither Xcode nor
+the Command Line Tools. Building from source does: run `xcode-select --install` first.
+
 Then grant the two permissions (see [Permissions](#permissions) below) and launch WoW.
 
 ## Controls
