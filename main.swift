@@ -8,19 +8,6 @@ import Darwin
 let refreshRate = 60.0  // calibration knob: match your slowest screen
 let scale = CommandLine.arguments.contains("--retina") ? 2 : 1  // --retina: 2x pixels, sharp on 4K, heavier on the GPU
 
-// Physical screens left→right. Every slice is as tall as the biggest screen (the game screen, 1:1);
-// the others keep their own shape and are scaled, so no part of the canvas is ever off-screen.
-func slices(_ sizes: [CGSize]) -> (CGSize, [CGRect]) {
-    let h = sizes.max { $0.width * $0.height < $1.width * $1.height }?.height ?? 0
-    var x: CGFloat = 0
-    let rects = sizes.map { s -> CGRect in
-        let w = (s.width * h / s.height).rounded()
-        defer { x += w }
-        return CGRect(x: x, y: 0, width: w, height: h)
-    }
-    return (CGSize(width: x, height: h), rects)
-}
-
 if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--selftest-preferences" {
     let prefs = SpanPreferences(domain: CommandLine.arguments[2])
     let expected = CommandLine.arguments[3] == "on"
@@ -28,11 +15,33 @@ if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--selftest-pre
 }
 
 if CommandLine.arguments.contains("--selftest") {
-    var (size, r) = slices([CGSize(width: 1920, height: 1080), CGSize(width: 900, height: 1600)])  // 16:9 game screen + portrait side screen
-    precondition(size == CGSize(width: 2528, height: 1080))
-    precondition(r[1] == CGRect(x: 1920, y: 0, width: 608, height: 1080))
-    (size, r) = slices([CGSize(width: 1920, height: 1080), CGSize(width: 1600, height: 900)])  // + landscape 1600x900 side screen
-    precondition(size == CGSize(width: 3840, height: 1080) && r[0].width == 1920)
+    func normalWindow(_ owner: String, _ pid: pid_t, _ id: Int) -> [String: Any] {
+        [kCGWindowOwnerName as String: owner, kCGWindowOwnerPID as String: pid,
+         kCGWindowNumber as String: id, kCGWindowLayer as String: 0, kCGWindowIsOnscreen as String: true]
+    }
+    let desktopWindows = [normalWindow("Pangolin", 101, 1), normalWindow("Wow", 202, 2)]
+    precondition(foregroundGameWindow(in: desktopWindows, frontPID: 202, bundleID: "com.blizzard.worldofwarcraft")?[kCGWindowNumber as String] as? Int == 2,
+                 "an unrelated window above WoW must not prevent the foreground game from spanning")
+    precondition(foregroundGameWindow(in: desktopWindows, frontPID: 101, bundleID: "example.pangolin") == nil,
+                 "the helper must not capture WoW when a different app is active")
+    let relaunched = desktopWindows + [normalWindow("World of Warcraft", 303, 3)]
+    precondition(foregroundGameWindow(in: relaunched, frontPID: 303, bundleID: "com.blizzard.worldofwarcraft")?[kCGWindowNumber as String] as? Int == 3,
+                 "use the new game PID after relaunch regardless of the window owner label")
+    precondition(foregroundGameWindow(in: relaunched, frontPID: nil, bundleID: nil) == nil,
+                 "do not infer focus from window order when the foreground app is unknown")
+    let acer = SpanDisplay(uuid: "acer", id: 1, name: "Acer", bounds: CGRect(x: 0, y: 0, width: 1920, height: 1080), isMain: true)
+    let portrait = SpanDisplay(uuid: "portrait", id: 2, name: "Portrait", bounds: CGRect(x: 1920, y: -328, width: 792, height: 1408), isMain: false)
+    let extra = SpanDisplay(uuid: "extra", id: 3, name: "Extra", bounds: CGRect(x: 0, y: 1080, width: 1866, height: 1206), isMain: false)
+    let automatic = DisplayLayout(selection: nil, in: [acer, portrait])!
+    precondition(automatic.geometry.size == CGSize(width: 2528, height: 1080))
+    precondition(automatic.geometry.slices[1] == CGRect(x: 1920, y: 0, width: 608, height: 1080))
+    let selection = DisplaySelection(game: acer.uuid, offhand: portrait.uuid, gameOnLeft: false)
+    let reversed = DisplayLayout(selection: selection, in: [acer, extra, portrait])!
+    precondition(reversed.displays == [portrait, acer] && reversed.geometry.slices[1].minX == 608)
+    precondition(DisplayLayout(selection: nil, in: [acer, extra, portrait]) == nil)
+    precondition(DisplayLayout(selection: selection, in: [acer, extra]) == nil)
+    precondition(DisplayLayout(selection: nil, in: [acer]) == nil)
+    precondition(DisplayLayout(selection: DisplaySelection(game: acer.uuid, offhand: acer.uuid, gameOnLeft: true), in: [acer, portrait]) == nil)
     let game = CGRect(x: -2528, y: 28, width: 1815, height: 1049)
     precondition(clamp(CGPoint(x: -2000, y: 4), to: game) == CGPoint(x: -2000, y: 28))
     precondition(clamp(CGPoint(x: -700, y: 1000), to: game) == CGPoint(x: -714, y: 1000),
@@ -72,6 +81,8 @@ if CommandLine.arguments.contains("--selftest") {
     precondition(prefs.enabled && prefs.showsMenuBar)
     prefs.setEnabled(false)
     prefs.setShowsMenuBar(false)
+    prefs.setDisplaySelection(selection)
+    precondition(SpanPreferences(domain: suite).displaySelection == selection)
     checkChild("off")
     prefs.setEnabled(true)
     prefs.setShowsMenuBar(true)
@@ -221,9 +232,8 @@ func makeOnboarding() -> (NSWindow, OnboardingActions, (Bool, Bool, Bool) -> Voi
     })
 }
 
-func displayID(_ s: NSScreen) -> CGDirectDisplayID { s.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as! CGDirectDisplayID }
-
 @MainActor final class Span {
+    let layout: DisplayLayout
     let vsize: CGSize
     let rects: [CGRect]
     let saved: [(CGDirectDisplayID, CGDisplayMode, CGRect)]
@@ -237,16 +247,15 @@ func displayID(_ s: NSScreen) -> CGDirectDisplayID { s.deviceDescription[NSDevic
     var stream: SCStream?
     var captureTask: Task<Void, Never>?
     var preparation: Task<Void, Never>?
+    var onPlaced: (() -> Void)?
 
-    init() {
-        let physical = NSScreen.screens.sorted { $0.frame.minX < $1.frame.minX }
-        guard !physical.isEmpty else { fail("no physical displays available") }
-        (vsize, rects) = slices(physical.map(\.frame.size))
-
-        // Snapshot each real screen's mode and origin; creating the virtual display can disturb both.
-        saved = physical.map { s -> (CGDirectDisplayID, CGDisplayMode, CGRect) in
-            let id = displayID(s); return (id, CGDisplayCopyDisplayMode(id)!, CGDisplayBounds(id))
-        }
+    init(layout: DisplayLayout, connected: [SpanDisplay]) {
+        self.layout = layout
+        (vsize, rects) = layout.geometry
+        let screens = NSScreen.screens
+        let physical = layout.displays.compactMap { display in screens.first { displayID($0) == display.id } }
+        // Creating the virtual display can disturb even a screen not selected for mirroring.
+        saved = connected.compactMap { d in CGDisplayCopyDisplayMode(d.id).map { (d.id, $0, d.bounds) } }
 
         let desc = CGVirtualDisplayDescriptor()
         desc.queue = .main
@@ -254,7 +263,7 @@ func displayID(_ s: NSScreen) -> CGDirectDisplayID { s.deviceDescription[NSDevic
         desc.maxPixelsWide = UInt32(vsize.width) * UInt32(scale)
         desc.maxPixelsHigh = UInt32(vsize.height) * UInt32(scale)
         desc.sizeInMillimeters = CGSize(width: vsize.width * 0.265, height: vsize.height * 0.265)
-        desc.vendorID = 0xF0F0; desc.productID = 1; desc.serialNum = 1
+        desc.vendorID = spanVendor; desc.productID = 1; desc.serialNum = 1
         guard let display = CGVirtualDisplay(descriptor: desc) else { fail("could not create virtual display") }
         vd = display
         let settings = CGVirtualDisplaySettings()
@@ -399,23 +408,21 @@ func displayID(_ s: NSScreen) -> CGDirectDisplayID { s.deviceDescription[NSDevic
         }
     }
 
-    // Mirror only while the frontmost window (first normal-layer window, front-to-back) sits on the
-    // virtual display, so Cmd-Tab away gives you your normal desktop back.
-    // Also check the active app when LaunchServices has one (e.g. the Finder can be frontmost
-    // without owning a normal-layer window).
+    // Mirror the foreground WoW client's normal window, independent of global window order.
     // Windowed WoW (which Offhand requires) keeps the display's shape for its game area and puts a
     // title bar on top, so it never quite fills the display. Mirror only the game area: the bottom
     // `width / aspect` rows of the window. Returns that rect in virtual-display points, top-left origin.
     var active = false
-    let wowOwner = "Wow"  // WoW's process name in the window list
 
     // Anything else that opens on the invisible display (e.g. a browser link clicked in WoW) can't be
     // seen or reached, so move it onto the main display.
     func rescueStrayWindows(in list: [[String: Any]], on vb: CGRect) {
-        for w in list where (w[kCGWindowLayer as String] as? Int) == 0 && (w[kCGWindowOwnerName as String] as? String) != wowOwner {
+        for w in list where (w[kCGWindowLayer as String] as? Int) == 0 {
             guard let b = w[kCGWindowBounds as String], let r = CGRect(dictionaryRepresentation: b as! CFDictionary),
                   r.width > 100, r.height > 100, vb.contains(CGPoint(x: r.midX, y: r.midY)),
-                  let pid = w[kCGWindowOwnerPID as String] as? pid_t else { continue }
+                  let pid = w[kCGWindowOwnerPID as String] as? pid_t,
+                  let app = NSRunningApplication(processIdentifier: pid),
+                  !isWoWBundle(app.bundleIdentifier) else { continue }
             var wins: CFTypeRef?
             guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXWindowsAttribute as CFString, &wins) == .success,
                   let axWindows = wins as? [AXUIElement] else { continue }
@@ -477,10 +484,9 @@ func displayID(_ s: NSScreen) -> CGDirectDisplayID { s.deviceDescription[NSDevic
         return content.offsetBy(dx: -canvas.minX, dy: -canvas.minY)
     }
 
-    func gameRectOnVirtual(in list: [[String: Any]], on canvas: CGRect, frontPID: pid_t?) -> CGRect? {
-        guard let front = list.first(where: { isOnScreen($0) && ($0[kCGWindowLayer as String] as? Int) == 0 && ($0[kCGWindowAlpha as String] as? Double ?? 1) > 0 }),
-              (front[kCGWindowOwnerName as String] as? String) == wowOwner,
-              frontPID == nil || (front[kCGWindowOwnerPID as String] as? pid_t) == frontPID,
+    func gameRectOnVirtual(in list: [[String: Any]], on canvas: CGRect, foreground: NSRunningApplication?) -> CGRect? {
+        guard let front = foregroundGameWindow(in: list, frontPID: foreground?.processIdentifier,
+                                              bundleID: foreground?.bundleIdentifier),
               let b = front[kCGWindowBounds as String], let frame = CGRect(dictionaryRepresentation: b as! CFDictionary),
               frame.width > 400
         else { return nil }
@@ -532,8 +538,8 @@ func displayID(_ s: NSScreen) -> CGDirectDisplayID { s.deviceDescription[NSDevic
         guard !shuttingDown else { return }
         let canvas = CGDisplayBounds(vd.displayID)
         let list = CGWindowListCopyWindowInfo(.excludeDesktopElements, kCGNullWindowID) as? [[String: Any]] ?? []
-        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let src = missionControlOpen(in: list) ? nil : gameRectOnVirtual(in: list, on: canvas, frontPID: frontPID)
+        let foreground = NSWorkspace.shared.frontmostApplication
+        let src = missionControlOpen(in: list) ? nil : gameRectOnVirtual(in: list, on: canvas, foreground: foreground)
         rescueStrayWindows(in: list, on: canvas)
         wantsCapture = src != nil
         if wantsCapture, let started = captureStartedAt {
@@ -563,6 +569,20 @@ func displayID(_ s: NSScreen) -> CGDirectDisplayID { s.deviceDescription[NSDevic
         onVisibilityChanged?()
     }
 
+}
+
+func isWoWBundle(_ bundleID: String?) -> Bool {
+    bundleID?.caseInsensitiveCompare("com.blizzard.worldofwarcraft") == .orderedSame
+}
+
+func foregroundGameWindow(in list: [[String: Any]], frontPID: pid_t?, bundleID: String?) -> [String: Any]? {
+    guard let frontPID, isWoWBundle(bundleID) else { return nil }
+    return list.first {
+        ($0[kCGWindowOwnerPID as String] as? pid_t) == frontPID
+            && ($0[kCGWindowIsOnscreen as String] as? Bool) == true
+            && ($0[kCGWindowLayer as String] as? Int) == 0
+            && ($0[kCGWindowAlpha as String] as? Double ?? 1) > 0
+    }
 }
 
 // The virtual display is invisible: while mirroring keep the cursor on it, otherwise keep it off it.
@@ -643,6 +663,7 @@ extension Span {
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
             guard !shuttingDown else { return }
             guard placeVirtual() else { fail("could not place virtual display") }
+            preparation = nil
             print("wow-span: virtual display \"WoW Span\" \(Int(vsize.width))x\(Int(vsize.height)) is live.")
             mirror.onFirstFrame = { [weak self] in
                 guard let self, self.wantsCapture else { return }
@@ -662,6 +683,7 @@ extension Span {
             RunLoop.main.add(timer, forMode: .common)
             tickTimer = timer
             tick()
+            onPlaced?()
         }
     }
 
@@ -739,6 +761,7 @@ extension Span {
     private var screen = false
     private var access = false
     private var reportedMissing = false
+    private var layoutAvailable = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         enabledItem = add("Enabled", #selector(toggleEnabled))
@@ -753,6 +776,8 @@ extension Span {
         let events = DistributedNotificationCenter.default()
         events.addObserver(self, selector: #selector(preferencesChanged(_:)), name: SpanPreferences.changed, object: nil)
         events.addObserver(self, selector: #selector(openPermissionsRequested(_:)), name: SpanPreferences.openPermissions, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(screenParametersChanged(_:)),
+                                               name: NSApplication.didChangeScreenParametersNotification, object: nil)
         refresh()
     }
 
@@ -770,6 +795,13 @@ extension Span {
     }
 
     @objc private func openPermissionsRequested(_ note: Notification) { showPermissions() }
+    @objc private func screenParametersChanged(_ note: Notification) { scheduleLayoutRefresh() }
+
+    private func scheduleLayoutRefresh() {
+        // Coalesce the display notifications generated while the virtual display is being positioned.
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(refresh), object: nil)
+        perform(#selector(refresh), with: nil, afterDelay: 0.5)
+    }
     @objc private func toggleEnabled() { prefs.setEnabled(!prefs.enabled); refresh() }
 
     @objc private func openControl() {
@@ -809,7 +841,7 @@ extension Span {
     }
     @objc private func quit() { NSApp.terminate(nil) }
 
-    private func refresh() {
+    @objc private func refresh() {
         let enabled = prefs.enabled
         screen = hasScreenRecording()
         access = hasAccessibility()
@@ -832,14 +864,22 @@ extension Span {
             permissionsTimer = nil
         }
 
+        let connected = SpanDisplay.connected()
+        let layout = DisplayLayout(selection: prefs.displaySelection, in: connected)
+        layoutAvailable = layout != nil
         updateMenu()
-        if enabled && ready && span == nil && !stopping && !terminating {
-            let newSpan = Span()
+        if enabled && ready && span == nil && !stopping && !terminating, let layout {
+            let newSpan = Span(layout: layout, connected: connected)
             span = newSpan
             newSpan.onVisibilityChanged = { [weak self] in self?.updateMenu() }
+            newSpan.onPlaced = { [weak self] in self?.scheduleLayoutRefresh() }
             newSpan.start()
-        } else if (!enabled || !ready) && span != nil {
-            stopSpan()
+        } else if let span {
+            if !enabled || !ready || layout == nil {
+                stopSpan()
+            } else if span.preparation == nil && layout != span.layout {
+                stopSpan()
+            }
         }
     }
 
@@ -861,6 +901,9 @@ extension Span {
         } else if !enabled {
             item?.button?.attributedTitle = NSAttributedString(string: "WoW Span Off", attributes: [.foregroundColor: NSColor.secondaryLabelColor])
             item?.button?.toolTip = "WowSpan is disabled"
+        } else if !layoutAvailable {
+            item?.button?.attributedTitle = NSAttributedString(string: "⚠ WoW Span")
+            item?.button?.toolTip = "Choose two connected displays in WowSpan Control"
         } else {
             let active = span?.active == true
             item?.button?.attributedTitle = NSAttributedString(string: "WoW Span")

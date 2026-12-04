@@ -54,6 +54,17 @@ spanned session; removing the display during play may move the game to a physica
 Quitting **WowSpan Control** does not turn the helper off. **Quit WowSpan** exits the helper, but
 the watcher restarts it while Offhand is on.
 
+### Choose and arrange displays
+
+In **WowSpan Control**, choose a **Game display**, an **Offhand display**, and whether the game
+goes on the left or right of the virtual canvas. The preview gives the canvas size and the seam
+to enter in the Offhand wizard. **Apply Layout** saves the pair and rebuilds the canvas; quit WoW
+before applying, then relaunch it. This doesn't rearrange your macOS desktop.
+
+With exactly two active displays, WowSpan can pick them automatically. With additional displays,
+select the two you want to use; the others stay on the desktop. If a saved display disconnects,
+WowSpan waits for it to return or for you to choose a replacement.
+
 ## Permissions
 
 wow-span needs two macOS permissions:
@@ -108,9 +119,8 @@ stale `WowSpan.app` entry and re-add the current one:
 
 ## Set up WoW and Offhand (once)
 
-Your monitors are laid out left→right in the order of System Settings → Displays. The biggest
-monitor is shown 1:1 and should be your game screen (Offhand's "Mainhand"); the others are scaled
-to its height. The helper's virtual display is called **WoW Span**.
+The **Game display** is shown at its configured desktop size; the **Offhand display** is scaled
+to match its height. The helper's virtual display is called **WoW Span**.
 
 1. In WoW: **Options → Graphics → Monitor: WoW Span**, **Display Mode: Windowed**.
    (Offhand requires Windowed; wow-span hides the title bar for you.)

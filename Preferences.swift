@@ -14,6 +14,9 @@ struct SpanPreferences {
 
     var enabled: Bool { read("WowSpanEnabled") }
     var showsMenuBar: Bool { read("WowSpanShowsMenuBar") }
+    var displaySelection: DisplaySelection? {
+        defaults.stringArray(forKey: "WowSpanDisplaySelection").flatMap(DisplaySelection.init(stored:))
+    }
 
     private func read(_ key: String) -> Bool {
         defaults.object(forKey: key) == nil || defaults.bool(forKey: key)
@@ -21,8 +24,9 @@ struct SpanPreferences {
 
     func setEnabled(_ value: Bool) { write(value, key: "WowSpanEnabled") }
     func setShowsMenuBar(_ value: Bool) { write(value, key: "WowSpanShowsMenuBar") }
+    func setDisplaySelection(_ value: DisplaySelection?) { write(value?.stored, key: "WowSpanDisplaySelection") }
 
-    private func write(_ value: Bool, key: String) {
+    private func write(_ value: Any?, key: String) {
         defaults.set(value, forKey: key)
         // Flush the shared suite before waking the other GUI process.
         defaults.synchronize()

@@ -4,7 +4,7 @@
 set -e
 cd ${0:A:h}
 
-swiftc -O -swift-version 5 -import-objc-header VirtualDisplay.h main.swift Preferences.swift -o wow-span
+swiftc -O -swift-version 5 -import-objc-header VirtualDisplay.h main.swift Preferences.swift DisplayLayout.swift -o wow-span
 swiftc -O unmirror.swift -o unmirror
 
 # A STABLE designated requirement, so the macOS permission grants survive a rebuild.
@@ -65,7 +65,7 @@ rm -f wow-span
 
 control="WowSpan Control.app"
 mkdir -p "$control/Contents/MacOS"
-swiftc -O -swift-version 5 Control/main.swift Preferences.swift -o "$control/Contents/MacOS/WowSpanControl"
+swiftc -O -swift-version 5 Control/main.swift Preferences.swift DisplayLayout.swift -o "$control/Contents/MacOS/WowSpanControl"
 cat > "$control/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
