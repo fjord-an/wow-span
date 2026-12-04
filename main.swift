@@ -7,6 +7,19 @@ import Darwin
 
 let refreshRate = 60.0  // calibration knob: match your slowest screen
 let scale = CommandLine.arguments.contains("--retina") ? 2 : 1  // --retina: 2x pixels, sharp on 4K, heavier on the GPU
+let titleBar: CGFloat = 28
+
+func gameResolution(canvas: CGSize, pixels: CGSize) -> CGSize {
+    CGSize(width: pixels.width, height: ((canvas.height - titleBar) * pixels.height / canvas.height).rounded())
+}
+
+// Top-left coordinates relative to the physical screen. Use the same scale on both
+// axes so a game window that does not fill the canvas is letterboxed, not stretched.
+func aspectFit(_ image: CGSize, in screen: CGSize) -> CGRect {
+    let k = min(screen.width / image.width, screen.height / image.height)
+    let width = image.width * k, height = image.height * k
+    return CGRect(x: (screen.width - width) / 2, y: (screen.height - height) / 2, width: width, height: height)
+}
 
 if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--selftest-preferences" {
     let prefs = SpanPreferences(domain: CommandLine.arguments[2])
@@ -34,6 +47,11 @@ if CommandLine.arguments.contains("--selftest") {
     let extra = SpanDisplay(uuid: "extra", id: 3, name: "Extra", bounds: CGRect(x: 0, y: 1080, width: 1866, height: 1206), isMain: false)
     let automatic = DisplayLayout(selection: nil, in: [acer, portrait])!
     precondition(automatic.geometry.size == CGSize(width: 2528, height: 1080))
+    let fullCanvas = CGSize(width: 2528, height: 1108)
+    precondition(gameResolution(canvas: fullCanvas, pixels: fullCanvas) == CGSize(width: 2528, height: 1080))
+    precondition(gameResolution(canvas: fullCanvas, pixels: CGSize(width: 5056, height: 2216)) == CGSize(width: 5056, height: 2160))
+    precondition(aspectFit(CGSize(width: 1440, height: 1080), in: acer.bounds.size) == CGRect(x: 240, y: 0, width: 1440, height: 1080))
+    precondition(aspectFit(acer.bounds.size, in: acer.bounds.size) == CGRect(origin: .zero, size: acer.bounds.size))
     precondition(automatic.geometry.slices[1] == CGRect(x: 1920, y: 0, width: 608, height: 1080))
     let selection = DisplaySelection(game: acer.uuid, offhand: portrait.uuid, gameOnLeft: false)
     let reversed = DisplayLayout(selection: selection, in: [acer, extra, portrait])!
@@ -235,6 +253,8 @@ func makeOnboarding() -> (NSWindow, OnboardingActions, (Bool, Bool, Bool) -> Voi
 @MainActor final class Span {
     let layout: DisplayLayout
     let vsize: CGSize
+    var canvasSize: CGSize { CGSize(width: vsize.width, height: vsize.height + titleBar) }
+    let readyFile = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent(".wow-span-canvas")
     let rects: [CGRect]
     let saved: [(CGDirectDisplayID, CGDisplayMode, CGRect)]
     var vd: CGVirtualDisplay!
@@ -261,15 +281,14 @@ func makeOnboarding() -> (NSWindow, OnboardingActions, (Bool, Bool, Bool) -> Voi
         desc.queue = .main
         desc.name = "WoW Span"
         desc.maxPixelsWide = UInt32(vsize.width) * UInt32(scale)
-        desc.maxPixelsHigh = UInt32(vsize.height) * UInt32(scale)
-        desc.sizeInMillimeters = CGSize(width: vsize.width * 0.265, height: vsize.height * 0.265)
+        desc.maxPixelsHigh = UInt32(canvasSize.height) * UInt32(scale)
+        desc.sizeInMillimeters = CGSize(width: vsize.width * 0.265, height: canvasSize.height * 0.265)
         desc.vendorID = spanVendor; desc.productID = 1; desc.serialNum = 1
         guard let display = CGVirtualDisplay(descriptor: desc) else { fail("could not create virtual display") }
         vd = display
         let settings = CGVirtualDisplaySettings()
         settings.hiDPI = scale == 2 ? 1 : 0
-        settings.modes = [CGVirtualDisplayMode(width: UInt32(vsize.width) * UInt32(scale), height: UInt32(vsize.height) * UInt32(scale), refreshRate: refreshRate)!,
-                          CGVirtualDisplayMode(width: UInt32(vsize.width), height: UInt32(vsize.height), refreshRate: refreshRate)!]
+        settings.modes = [CGVirtualDisplayMode(width: UInt32(canvasSize.width) * UInt32(scale), height: UInt32(canvasSize.height) * UInt32(scale), refreshRate: refreshRate)!]
         guard vd.apply(settings) else { fail("could not configure virtual display") }
         makeWindows(on: physical)
     }
@@ -298,10 +317,11 @@ func makeOnboarding() -> (NSWindow, OnboardingActions, (Bool, Bool, Bool) -> Voi
         // it belongs.
         let left = saved.map { $0.2.minX }.min()!
         CGConfigureDisplayOrigin(cfg, vd.displayID, Int32(left - vsize.width), 0)
-        // Pick the mode that is vsize in points at the requested pixel scale.
+        // Pick the mode with room for the full game area plus its title bar.
         let opts = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
         if let modes = CGDisplayCopyAllDisplayModes(vd.displayID, opts) as? [CGDisplayMode],
-           let m = modes.first(where: { $0.width == Int(vsize.width) && $0.pixelWidth == Int(vsize.width) * scale }) {
+           let m = modes.first(where: { $0.width == Int(canvasSize.width) && $0.height == Int(canvasSize.height)
+               && $0.pixelWidth == Int(canvasSize.width) * scale && $0.pixelHeight == Int(canvasSize.height) * scale }) {
             CGConfigureDisplayWithDisplayMode(cfg, vd.displayID, m, nil)
         } else { print("wow-span: no \(scale)x mode offered; continuing at default") }
         return CGCompleteDisplayConfiguration(cfg, .forSession) == .success
@@ -380,16 +400,16 @@ func makeOnboarding() -> (NSWindow, OnboardingActions, (Bool, Bool, Bool) -> Voi
     var cursorLayers: [CALayer] = []
     func makeWindows(on physical: [NSScreen]) {
         let arrowImage = arrow.image.cgImage(forProposedRect: nil, context: nil, hints: nil)
-        for (screen, r) in zip(physical, rects) {
+        for screen in physical {
             let w = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
             w.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
             w.ignoresMouseEvents = true
             w.collectionBehavior = [.canJoinAllSpaces, .stationary]
             w.backgroundColor = .black
             let v = NSView(); v.wantsLayer = true
-            v.layer!.contentsGravity = .resize
-            v.layer!.contentsRect = CGRect(x: r.minX / vsize.width, y: r.minY / vsize.height,
-                                           width: r.width / vsize.width, height: r.height / vsize.height)
+            let image = CALayer()
+            image.contentsGravity = .resize
+            v.layer!.addSublayer(image)
             w.contentView = v
             w.setFrame(screen.frame, display: false)
             if let arrowImage {
@@ -403,7 +423,7 @@ func makeOnboarding() -> (NSWindow, OnboardingActions, (Bool, Bool, Bool) -> Voi
                 v.layer!.addSublayer(cursor)
                 cursorLayers.append(cursor)
             }
-            windows.append(w); mirror.layers.append(v.layer!)
+            windows.append(w); mirror.layers.append(image)
             windowDisplays.append(displayID(screen))
         }
     }
@@ -453,8 +473,8 @@ func makeOnboarding() -> (NSWindow, OnboardingActions, (Bool, Bool, Bool) -> Voi
     // limit would move the game under the player's cursor.
     var placedWoWWindow: CGWindowID?
     nonisolated static func windowNeedsPlacement(_ frame: CGRect, on canvas: CGRect) -> Bool {
-        abs(frame.minX - canvas.minX) > 1 || frame.width < canvas.width - 1
-            || !canvas.contains(CGPoint(x: frame.midX, y: frame.midY))
+        abs(frame.minX - canvas.minX) > 1 || abs(frame.minY - canvas.minY) > 1
+            || abs(frame.width - canvas.width) > 1 || abs(frame.height - canvas.height) > 1
     }
 
     func placeWoWWindow(_ window: [String: Any], on canvas: CGRect) {
@@ -474,9 +494,7 @@ func makeOnboarding() -> (NSWindow, OnboardingActions, (Bool, Bool, Bool) -> Voi
     }
 
     nonisolated static func gameContent(in frame: CGRect, on canvas: CGRect) -> CGRect? {
-        // Match the windowed title-bar allowance in wow-span-watch.sh. Never mirror the title bar
-        // or map cursor positions into it, even when WoW is too narrow or partly off the canvas.
-        let titleBar: CGFloat = 28
+        // Never mirror the title bar or map cursor positions into it.
         guard frame.height > titleBar else { return nil }
         let content = CGRect(x: frame.minX, y: frame.minY + titleBar, width: frame.width, height: frame.height - titleBar)
             .intersection(canvas)
@@ -502,8 +520,9 @@ func makeOnboarding() -> (NSWindow, OnboardingActions, (Bool, Bool, Bool) -> Voi
         guard let src = source else { return nil }
         let vb = CGDisplayBounds(vd.displayID), k = src.width / vsize.width
         for (r, id) in zip(rects, windowDisplays) {
-            let phys = CGDisplayBounds(id)
             let virt = CGRect(x: vb.minX + src.minX + r.minX * k, y: vb.minY + src.minY, width: r.width * k, height: src.height)
+            let screen = CGDisplayBounds(id)
+            let phys = aspectFit(virt.size, in: screen.size).offsetBy(dx: screen.minX, dy: screen.minY)
             let (from, to) = toVirtual ? (phys, virt) : (virt, phys)
             if from.contains(p) {
                 return CGPoint(x: to.minX + (p.x - from.minX) * to.width / from.width, y: to.minY + (p.y - from.minY) * to.height / from.height)
@@ -515,21 +534,34 @@ func makeOnboarding() -> (NSWindow, OnboardingActions, (Bool, Bool, Bool) -> Voi
     var source: CGRect?
     func applyCrop(_ src: CGRect) {
         let k = src.width / vsize.width
-        for (layer, r) in zip(mirror.layers, rects) {
-            let top = src.minY / vsize.height, h = src.height / vsize.height
+        let canvasHeight = CGDisplayBounds(vd.displayID).height
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        for (i, layer) in mirror.layers.enumerated() {
+            let r = rects[i]
+            let top = src.minY / canvasHeight, h = src.height / canvasHeight
             layer.contentsRect = CGRect(x: (src.minX + r.minX * k) / vsize.width, y: contentsYFromTop ? top : 1 - top - h,
                                         width: r.width * k / vsize.width, height: h)
+            let screen = windows[i].frame.size
+            let viewport = aspectFit(CGSize(width: r.width * k, height: src.height), in: screen)
+            layer.frame = CGRect(x: viewport.minX, y: screen.height - viewport.maxY,
+                                 width: viewport.width, height: viewport.height)
         }
+        CATransaction.commit()
     }
     // Display reconfiguration (ours, or macOS reshuffling) can leave a mirror window off its screen.
     // Recompute from CGDisplayBounds (always fresh; NSScreen frames can be stale) in Cocoa coordinates.
     func realign() {
         let mainH = CGDisplayBounds(CGMainDisplayID()).height
+        var resized = false
         for (w, id) in zip(windows, windowDisplays) {
             let b = CGDisplayBounds(id)
             let f = CGRect(x: b.minX, y: mainH - b.maxY, width: b.width, height: b.height)
-            if w.frame != f { w.setFrame(f, display: true) }
+            if w.frame != f {
+                resized = resized || w.frame.size != f.size
+                w.setFrame(f, display: true)
+            }
         }
+        if resized, let source { applyCrop(source) }
     }
     var captureStartedAt: TimeInterval?
     var wantsCapture = false
@@ -615,10 +647,10 @@ extension Span {
                 if !layer.isHidden { layer.isHidden = true }
                 continue
             }
-            let size = windows[i].frame.size
-            let point = CGPoint(x: sliceX * size.width / shownWidth,
-                                y: layerY(forCanvasY: virtualPoint.y, source: source, canvas: canvas, windowHeight: size.height))
-            let height = cursorHeightInCanvasPoints * size.height / source.height
+            let view = mirror.layers[i].frame
+            let point = CGPoint(x: view.minX + sliceX * view.width / shownWidth,
+                                y: view.minY + layerY(forCanvasY: virtualPoint.y, source: source, canvas: canvas, windowHeight: view.height))
+            let height = cursorHeightInCanvasPoints * view.height / source.height
             let bounds = CGRect(x: 0, y: 0, width: arrowSize.width * height / arrowSize.height, height: height)
             if layer.bounds != bounds { layer.bounds = bounds }
             if layer.position != point { layer.position = point }
@@ -640,7 +672,7 @@ extension Span {
         else if vb.contains(p) {
             // The physical screen touching the virtual one. The canvas sits to the LEFT of every
             // physical screen, so that is the leftmost one - not the one with the largest maxX.
-            let edge = saved[0].2
+            let edge = saved.min { $0.2.minX < $1.2.minX }!.2
             c = clamp(p, to: edge, allowRightEdge: true)  // preserve the Lan Mouse hand-off edge
         }
         if c != p { CGWarpMouseCursorPosition(c) }
@@ -648,7 +680,8 @@ extension Span {
     }
     func makeStream(_ display: SCDisplay) throws -> SCStream {
         let cfg = SCStreamConfiguration()
-        cfg.width = Int(vsize.width) * scale; cfg.height = Int(vsize.height) * scale
+        guard let mode = CGDisplayCopyDisplayMode(vd.displayID) else { fail("could not read the virtual display mode") }
+        cfg.width = mode.pixelWidth; cfg.height = mode.pixelHeight
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(refreshRate))
         // Leave buffers available while the compositor is still displaying a previous IOSurface.
         cfg.queueDepth = 3
@@ -663,8 +696,15 @@ extension Span {
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
             guard !shuttingDown else { return }
             guard placeVirtual() else { fail("could not place virtual display") }
+            guard let mode = CGDisplayCopyDisplayMode(vd.displayID),
+                  CGDisplayBounds(vd.displayID).size == canvasSize else { fail("virtual display did not accept the full canvas size") }
+            let resolution = gameResolution(canvas: canvasSize, pixels: CGSize(width: mode.pixelWidth, height: mode.pixelHeight))
+            do {
+                try "\(getpid()) \(Int(resolution.width))x\(Int(resolution.height))\n"
+                    .write(to: readyFile, atomically: true, encoding: .utf8)
+            } catch { print("wow-span: could not record the game resolution: \(error)") }
             preparation = nil
-            print("wow-span: virtual display \"WoW Span\" \(Int(vsize.width))x\(Int(vsize.height)) is live.")
+            print("wow-span: WoW Span is live; game area \(Int(vsize.width))×\(Int(vsize.height)) points, \(Int(resolution.width))×\(Int(resolution.height)) pixels")
             mirror.onFirstFrame = { [weak self] in
                 guard let self, self.wantsCapture else { return }
                 self.realign()
@@ -732,6 +772,10 @@ extension Span {
 
     func stop() async {
         shuttingDown = true
+        if FileManager.default.fileExists(atPath: readyFile.path) {
+            do { try FileManager.default.removeItem(at: readyFile) }
+            catch { print("wow-span: could not clear the game resolution: \(error)") }
+        }
         preparation?.cancel()
         tickTimer?.invalidate()
         if let cursorMonitor { NSEvent.removeMonitor(cursorMonitor) }
@@ -874,12 +918,10 @@ extension Span {
             newSpan.onVisibilityChanged = { [weak self] in self?.updateMenu() }
             newSpan.onPlaced = { [weak self] in self?.scheduleLayoutRefresh() }
             newSpan.start()
-        } else if let span {
-            if !enabled || !ready || layout == nil {
-                stopSpan()
-            } else if span.preparation == nil && layout != span.layout {
-                stopSpan()
-            }
+        } else if let span, !enabled || !ready || (span.preparation == nil && layout != span.layout) {
+            // Adding the canvas can temporarily mirror a physical display, removing it from
+            // NSScreen. Recheck the layout after placeVirtual restores the physical displays.
+            stopSpan()
         }
     }
 

@@ -1,8 +1,7 @@
 #!/bin/zsh
 # Run by the LaunchAgent (see install.sh).
 #
-# A healthy helper stays resident while Offhand is on, so its canvas is available before WoW
-# launches. A failed helper is not relaunched until the next WoW session or watcher restart.
+# A healthy helper stays resident while Offhand is on so the canvas is ready before WoW launches.
 #
 # The canvas sits to the LEFT of every physical screen, so Lan Mouse's edge barrier (which sits
 # at the union box's right edge) stays on the real right edge of the desktop.
@@ -13,7 +12,7 @@ zmodload zsh/datetime
 # macOS truncates process names at 16 characters ("World of Warcraf"), so
 # pgrep -x 'World of Warcraft' never matches. Match the full path instead.
 wow_pid() { pgrep -f 'World of Warcraft\.app/Contents/MacOS/World of Warcraft' | head -1; }
-helper() { pgrep -f 'WowSpan\.app/Contents/MacOS/wow-span' >/dev/null 2>&1; }
+helper_pid() { pgrep -f 'WowSpan\.app/Contents/MacOS/wow-span' | head -1; }
 # Offhand's account-wide on/off switch, as WoW last saved it
 offhand_on() {
   local -a saves=("$wtf"/Account/*/SavedVariables/Offhand.lua(N))
@@ -24,26 +23,33 @@ span_enabled() {
   local enabled=$(defaults read com.scottlandes.wow-span WowSpanEnabled 2>/dev/null)
   [[ $enabled != 0 ]]
 }
-# WoW saves its window size on quit and it drifts (resizes, macOS clamping), but Offhand only
-# recognizes a canvas of the exact pixel size it was set up on. Pin it back to the biggest window
-# that fits the span under the title bar, in pixels (--retina = 2x): 2528x1080 -> 4924x2104.
-titlebar=28                # calibration knob: WoW's title bar height in points
 normal_window=1920x1080   # WoW window size with Offhand off - set it to your game screen
-set_window() { sed -i '' "s/^SET GxWindowedResolution .*/SET GxWindowedResolution \"$1\"/" "$wtf/Config.wtf" }
+set_cvar() {
+  local key=$1 value=$2 file="$wtf/Config.wtf"
+  if grep -q "^SET $key " "$file"; then
+    grep -Fxq "SET $key \"$value\"" "$file" || sed -i '' "s/^SET $key .*/SET $key \"$value\"/" "$file"
+  else
+    printf 'SET %s "%s"\n' "$key" "$value" >> "$file"
+  fi
+}
 # HardwareCursor 1: the game does not draw a cursor into its frame. WowSpan draws the arrow on the
 # physical screens at the live pointer position instead, so clicking is not a frame behind.
-hardware_cursor() {
-  grep -q '^SET HardwareCursor ' "$wtf/Config.wtf" || echo 'SET HardwareCursor "1"' >> "$wtf/Config.wtf"
-  sed -i '' 's/^SET HardwareCursor .*/SET HardwareCursor "1"/' "$wtf/Config.wtf"
-}
 pin_window() {
-  if ! offhand_on || ! span_enabled; then set_window $normal_window; return; fi
-  hardware_cursor
-  local size=$(grep -o '[0-9]*x[0-9]* is live' "$dir/run.log" | tail -1 | cut -d' ' -f1)
-  [[ -n $size ]] || return
-  local W=${size%x*} H=${size#*x}
-  local h=$(( (H - titlebar) * 2 ))
-  set_window "$(( h * W / H ))x$h"
+  local helper_id=$1 canvas_id size
+  if ! offhand_on || ! span_enabled; then
+    set_cvar GxWindowedResolution "$normal_window"
+    # The helper draws its own arrow, so the game must stop drawing one too - but only while
+    # the helper is mirroring. Restore the game's own cursor when it is not.
+    set_cvar HardwareCursor 0
+    return
+  fi
+  # Accept only a ready canvas published by this running helper, not a size from an old log.
+  if [[ -z $helper_id || ! -r "$dir/.wow-span-canvas" ]]; then return 0; fi
+  read -r canvas_id size < "$dir/.wow-span-canvas" || return 0
+  if [[ $canvas_id != "$helper_id" || $size != <1->x<1-> ]]; then return 0; fi
+  set_cvar HardwareCursor 1
+  set_cvar GxWindowedResolution "$size"
+  return 0
 }
 
 # The game directory does not change between runs, and we need it BEFORE WoW starts: the canvas
@@ -79,9 +85,10 @@ while true; do
 
   if resolve_game_dir "$pid"; then
     if offhand_on; then
-      if helper; then
+      helper_id=$(helper_pid)
+      if [[ -n $helper_id ]]; then
         attempted=1
-        if [[ -z $pid && -f $wtf/Config.wtf ]]; then pin_window; fi
+        if [[ -z $pid && -f $wtf/Config.wtf ]]; then pin_window "$helper_id"; fi
       elif (( ! attempted )) || (( now >= retry_at )); then
         # The helper failed. Try again, but slowly: the helper never asks for a permission by
         # itself, so a slow retry cannot turn into a dialog loop - and it means granting the
@@ -95,12 +102,18 @@ while true; do
       fi
     else
       # Offhand is off: remove the canvas and restore the normal window size.
-      if helper; then
+      if [[ -n $(helper_pid) ]]; then
         pkill -f 'WowSpan\.app/Contents/MacOS/wow-span' 2>/dev/null || true
+      fi
+      # The helper is gone, so it cannot draw the replacement arrow. WoW reads HardwareCursor at
+      # launch, so restore it now for the next start; the quit path restores it again afterwards.
+      if [[ -n $pid || -f $wtf/Config.wtf ]]; then
+        set_cvar HardwareCursor 0
+        [[ -z $pid ]] && set_cvar GxWindowedResolution "$normal_window"
       fi
       attempted=0
       retry_at=0
-      if [[ -z $pid && -f $wtf/Config.wtf ]]; then pin_window; fi
+      if [[ -z $pid && -f $wtf/Config.wtf ]]; then pin_window ""; fi
     fi
   fi
   sleep 2

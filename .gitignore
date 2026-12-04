@@ -6,8 +6,10 @@ WowSpan Control.app/
 
 # Runtime state
 run.log
+.wow-span-canvas
 pid
 *.log
+dist/
 
 # Signing material (never commit a key)
 signing/

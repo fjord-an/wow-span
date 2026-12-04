@@ -184,9 +184,10 @@ holds an exclusive lock for its lifetime, so a second copy exits immediately ins
 - **Monitors left mirrored after a crash:** run `./unmirror`.
 - **WoW opened on one screen:** it launched before the virtual display was ready — relaunch it.
 - **WoW froze ~30 s after launch, every time:** WoW saved a window bigger than WoW Span, so it
-  overlaps monitors with different scaling and keeps resizing itself. Quit WoW, then in
-  `WTF/Config.wtf` set `GxWindowedResolution` to the span size, e.g.
-  `SET GxWindowedResolution "2528x1080"`.
+  overlaps monitors with different scaling and keeps resizing itself. Quit WoW and leave WowSpan
+  enabled until the watcher saves the correct resolution, then relaunch. The helper reserves
+  room for the title bar separately, so it doesn't squeeze the game area. A window that doesn't
+  fill the span gets black bars instead of being stretched.
 - **The game is in the wrong place on the canvas, or part of it is cut off:** the helper mirrors the
   game area and the window may not fill the canvas. Check `run.log` for a line about WoW not
   accepting full-span placement, and confirm the window is on **WoW Span** in WoW's Graphics
