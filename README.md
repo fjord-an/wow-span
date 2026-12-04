@@ -141,8 +141,9 @@ edge of your screens, where it belongs.
 
 If you do not use such a tool, the side the canvas sits on makes no difference to you.
 
-**Known issue:** Lan Mouse's own screen-bounds handling does not account for the virtual canvas
-either, so its barrier can land in the wrong place. This is not addressed yet.
+**Known issue:** Lan Mouse does not work on this machine at the moment, whatever window is in
+front — so this is not a wow-span placement problem. Whether the virtual canvas is involved is
+not known yet. Left alone for now.
 
 ## One helper, one canvas
 
