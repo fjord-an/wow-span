@@ -41,7 +41,7 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>com.scottlandes.wow-span</string>
   <key>CFBundleName</key><string>WowSpan</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>2.2.0</string>
+  <key>CFBundleShortVersionString</key><string>2.3.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
