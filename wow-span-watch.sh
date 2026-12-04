@@ -63,6 +63,16 @@ retry_at=0
 log="$dir/run.log"
 resolve_game_dir() {
   local pid=$1
+  # The folder the user picked in WowSpan Control wins: it is what they told us to use.
+  if [[ -r "$dir/.wow-span-gamedir" ]]; then
+    local chosen
+    chosen=$(head -1 "$dir/.wow-span-gamedir" | tr -d '\r')
+    if [[ -n $chosen ]] && game_install_valid "$chosen"; then
+      game_dir=$chosen
+      wtf="$chosen/WTF"
+      return 0
+    fi
+  fi
   if [[ -n $pid ]]; then
     game_dir=$(ps -o command= -p $pid | sed -E 's|^(.*)/World of Warcraft\.app/.*|\1|')
   elif [[ -z $game_dir ]]; then
@@ -70,20 +80,28 @@ resolve_game_dir() {
     # The client bundle can live anywhere: Battle.net installs to /Applications by default.
     local root
     for root in ${(f)"$(game_roots)"}; do
-      if [[ -d ${root%/}/WTF/Account ]]; then game_dir=${root%/}; break; fi
+      if game_install_valid "${root%/}"; then game_dir=${root%/}; break; fi
     done
   fi
   [[ -n $game_dir && -d $game_dir/WTF ]] || return 1
   wtf="$game_dir/WTF"
+}
+# A game install is the client bundle, or at least the folder the game writes its settings
+# into. Anything else is somebody else's folder.
+game_install_valid() {
+  local root=${1%/}
+  [[ -d $root/WTF/Account ]] || return 1
+  [[ -d "$root/World of Warcraft.app" || -f $root/WTF/Config.wtf ]]
 }
 # The WTF folder sits next to the client bundle: <root>/World of Warcraft.app and <root>/WTF.
 # Ask Spotlight first so any install location works, then cover the usual places.
 game_roots() {
   local -a roots
   local app
-  for app in $(mdfind "kMDItemFSName == 'World of Warcraft.app'" 2>/dev/null | head -10); do
-    roots+=("${app:h}")
-  done
+  # Read line by line: an install path can contain spaces.
+  while IFS= read -r app; do
+    [[ -n $app ]] && roots+=("${app:h}")
+  done < <(mdfind "kMDItemFSName == 'World of Warcraft.app'" 2>/dev/null | head -10)
   for app in "$HOME"/Games/World\ of\ Warcraft/*/World\ of\ Warcraft.app \
              /Applications/World\ of\ Warcraft.app \
              "$HOME"/Applications/World\ of\ Warcraft.app; do

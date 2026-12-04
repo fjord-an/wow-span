@@ -14,6 +14,9 @@ final class ControlApp: NSObject, NSApplicationDelegate {
     private let preview = NSTextField(wrappingLabelWithString: "")
     private let applyLayout = NSButton(title: "Apply Layout", target: nil, action: nil)
     private let automatic = NSButton(title: "Use Automatic Layout", target: nil, action: nil)
+    private let gameInstall = NSTextField(wrappingLabelWithString: "")
+    private let chooseInstall = NSButton(title: "Choose…", target: nil, action: nil)
+    private let forgetInstall = NSButton(title: "Use Automatic", target: nil, action: nil)
     private var displays: [SpanDisplay] = []
     private var loadedSelection: DisplaySelection?
     private var loaded = false
@@ -53,6 +56,11 @@ final class ControlApp: NSObject, NSApplicationDelegate {
         side.addItems(withTitles: ["Left", "Right"])
         applyLayout.target = self; applyLayout.action = #selector(saveLayout)
         automatic.target = self; automatic.action = #selector(useAutomatic)
+        chooseInstall.target = self; chooseInstall.action = #selector(pickGameInstall)
+        forgetInstall.target = self; forgetInstall.action = #selector(forgetGameInstall)
+        for button in [chooseInstall, forgetInstall] { button.bezelStyle = .rounded }
+        let installButtons = NSStackView(views: [chooseInstall, forgetInstall])
+        installButtons.spacing = 8
         let layoutButtons = NSStackView(views: [applyLayout, automatic])
         layoutButtons.spacing = 8
         let fields = NSGridView(views: [
@@ -62,7 +70,9 @@ final class ControlApp: NSObject, NSApplicationDelegate {
         ])
         fields.column(at: 0).xPlacement = .trailing
         fields.column(at: 1).xPlacement = .leading
-        let stack = NSStackView(views: [heading, enabled, menuBar, explanation, fields, preview, layoutButtons, status, buttons])
+        let installLabel = NSTextField(labelWithString: "Game install")
+        let stack = NSStackView(views: [heading, enabled, menuBar, explanation, fields, preview, layoutButtons,
+                                        installLabel, gameInstall, installButtons, status, buttons])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 12
@@ -76,6 +86,7 @@ final class ControlApp: NSObject, NSApplicationDelegate {
             stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -18),
             explanation.widthAnchor.constraint(equalTo: stack.widthAnchor),
             preview.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            gameInstall.widthAnchor.constraint(equalTo: stack.widthAnchor),
             status.widthAnchor.constraint(equalTo: stack.widthAnchor)
         ])
         let events = DistributedNotificationCenter.default()
@@ -166,6 +177,37 @@ final class ControlApp: NSObject, NSApplicationDelegate {
         prefs.setDisplaySelection(nil)
         refresh()
     }
+
+    @objc private func pickGameInstall() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Select"
+        panel.message = "Choose the folder that contains World of Warcraft.app and the WTF folder."
+        panel.directoryURL = GameInstall.resolved() ?? FileManager.default.homeDirectoryForCurrentUser
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            self?.acceptGameInstall(url)
+        }
+    }
+
+    private func acceptGameInstall(_ url: URL) {
+        guard let valid = GameInstall.validated(url) else {
+            let alert = NSAlert()
+            alert.messageText = "That folder is not a World of Warcraft install"
+            alert.informativeText = "It needs a WTF folder with an Account folder inside, next to World of Warcraft.app."
+            alert.beginSheetModal(for: window)
+            return
+        }
+        GameInstall.store(valid)
+        refresh()
+    }
+
+    @objc private func forgetGameInstall() {
+        GameInstall.store(nil)
+        refresh()
+    }
     @objc private func openPermissions() {
         DistributedNotificationCenter.default().postNotificationName(SpanPreferences.openPermissions,
                                                                       object: nil, userInfo: nil, deliverImmediately: true)
@@ -206,6 +248,23 @@ final class ControlApp: NSObject, NSApplicationDelegate {
             side.selectItem(at: left ? 0 : 1)
         }
         updatePreview()
+        updateGameInstall()
+    }
+
+    private func updateGameInstall() {
+        let chosen = GameInstall.stored()
+        let found = GameInstall.discovered()
+        forgetInstall.isEnabled = chosen != nil
+        if let chosen {
+            gameInstall.stringValue = "Using \(chosen.path)"
+            gameInstall.textColor = .labelColor
+        } else if let found {
+            gameInstall.stringValue = "Found \(found.path)"
+            gameInstall.textColor = .labelColor
+        } else {
+            gameInstall.stringValue = "World of Warcraft was not found. Choose its install folder so WowSpan can start the canvas before the game launches."
+            gameInstall.textColor = .systemRed
+        }
     }
 }
 

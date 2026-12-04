@@ -78,6 +78,14 @@ With exactly two active displays, WowSpan can pick them automatically. With addi
 select the two you want to use; the others stay on the desktop. If a saved display disconnects,
 WowSpan waits for it to return or for you to choose a replacement.
 
+### Point WowSpan at your game
+
+WowSpan has to know where World of Warcraft is installed, because the canvas must exist before
+the game launches. **WowSpan Control** shows the install it found, or says that it found none.
+When it finds none, choose the folder with **Choose…**: pick the directory that holds
+`World of Warcraft.app` and the `WTF` folder. The choice is saved and used from then on.
+**Use Automatic** goes back to letting WowSpan look for the install itself.
+
 ## Permissions
 
 wow-span needs two macOS permissions:
