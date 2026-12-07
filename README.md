@@ -84,7 +84,13 @@ WowSpan has to know where World of Warcraft is installed, because the canvas mus
 the game launches. **WowSpan Control** shows the install it found, or says that it found none.
 When it finds none, choose the folder with **Choose…**: pick the directory that holds
 `World of Warcraft.app` and the `WTF` folder. The choice is saved and used from then on.
-**Use Automatic** goes back to letting WowSpan look for the install itself.
+**Use Automatic** goes back to letting WowSpan look for the install itself. When more than one
+install is found, WowSpan does not guess: it waits until you pick one in **WowSpan Control**.
+
+If the picture is boxed in with large black bars, quit WoW completely and leave WowSpan enabled.
+Run `install.sh` if the watcher isn't installed: opening `WowSpan.app` alone doesn't update WoW's
+saved windowed resolution. The watcher uses the canvas size for your selected displays and
+updates the setting only while WoW is closed. Then relaunch WoW in Windowed mode.
 
 ## Permissions
 
@@ -221,7 +227,8 @@ holds an exclusive lock for its lifetime, so a second copy exits immediately ins
 
 - **The cursor is missing, or macOS's arrow and the game's arrow both show:** wow-span draws its
   own arrow and keeps the game from drawing one. Run `/console HardwareCursor 1` in WoW. The
-  watcher sets the same value in `Config.wtf` whenever WoW quits.
+  watcher sets the same value in `Config.wtf` while WoW is not running, and puts your own value
+  back when the helper is off.
 - **The drawn cursor is in the wrong place:** it is drawn at the live pointer position, but the
   game area and the pointer must be in the same coordinate space. If the arrow is mirrored
   vertically, you are running an older build — update and rebuild.
@@ -237,6 +244,9 @@ holds an exclusive lock for its lifetime, so a second copy exits immediately ins
 - The watcher logs a failed helper and backs off instead of retrying in a loop. If the helper
   cannot start, fix the cause and run
   `launchctl kickstart -k "gui/$(id -u)/com.scottlandes.wow-span"`.
+- The menu bar item shows **⚠ WoW Span** when the helper stopped on its own, and the tooltip
+  says why. A canvas that keeps getting rebuilt stops the rebuilds instead of looping: toggle
+  **Enabled** off and on, or change the display selection, to start it again.
 
 ## Uninstall
 

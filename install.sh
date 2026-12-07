@@ -13,17 +13,26 @@ if (( build )) || [[ ! -d "$dir/WowSpan.app" || ! -d "$dir/WowSpan Control.app" 
 else
   echo "Using the bundled WowSpan.app. Pass --build to rebuild it from source."
 fi
-plist=~/Library/LaunchAgents/com.scottlandes.wow-span.plist
-cat > $plist <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>com.scottlandes.wow-span</string>
-  <key>ProgramArguments</key><array><string>/bin/zsh</string><string>$dir/wow-span-watch.sh</string></array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-</dict></plist>
-PLIST
+agents=~/Library/LaunchAgents
+mkdir -p "$agents"
+plist=$agents/com.scottlandes.wow-span.plist
+# The plist is built with plutil, so a path with a space or an ampersand in it cannot turn
+# into broken XML. It is written next to its destination, checked, and only then moved into
+# place: launchctl is never handed a plist that does not parse.
+tmp=$plist.wowspan.$$
+/usr/bin/plutil -create xml1 "$tmp"
+/usr/bin/plutil -insert Label -string com.scottlandes.wow-span "$tmp"
+/usr/bin/plutil -insert ProgramArguments -array "$tmp"
+/usr/bin/plutil -insert ProgramArguments.0 -string /bin/zsh "$tmp"
+/usr/bin/plutil -insert ProgramArguments.1 -string "$dir/wow-span-watch.sh" "$tmp"
+/usr/bin/plutil -insert RunAtLoad -bool true "$tmp"
+/usr/bin/plutil -insert KeepAlive -bool true "$tmp"
+if ! /usr/bin/plutil -lint "$tmp"; then
+  rm -f "$tmp"
+  echo "The LaunchAgent file did not parse; nothing was changed."
+  exit 1
+fi
+mv -f "$tmp" "$plist"
 launchctl bootout gui/$(id -u)/com.scottlandes.wow-span 2>/dev/null || true
 launchctl bootstrap gui/$(id -u) $plist
 echo "Installed. Allow $dir/WowSpan.app in Screen & System Audio Recording and Accessibility in System Settings."

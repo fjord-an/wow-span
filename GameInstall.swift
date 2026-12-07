@@ -11,6 +11,15 @@ import AppKit
 enum GameInstall {
     static let fileName = ".wow-span-gamedir"
 
+    /// The path cannot be used as a game install.
+    enum StoreError: LocalizedError {
+        case invalidPath
+
+        var errorDescription: String? {
+            "That folder is not a World of Warcraft install. It needs a WTF folder with an Account folder inside, next to World of Warcraft.app."
+        }
+    }
+
     static var fileURL: URL {
         Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent(fileName)
     }
@@ -31,18 +40,34 @@ enum GameInstall {
     }
 
     static func stored() -> URL? {
+        guard let path = savedPath() else { return nil }
+        return validated(URL(fileURLWithPath: path))
+    }
+
+    /// The path the user chose, whether or not it still points at an install.
+    ///
+    /// The Control app needs this to know that there is something to reset, even when the
+    /// install it names is gone.
+    static func savedPath() -> String? {
         guard let text = try? String(contentsOf: fileURL, encoding: .utf8) else { return nil }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        return validated(URL(fileURLWithPath: trimmed))
+        return trimmed
     }
 
-    static func store(_ url: URL?) {
+    /// Remember the install to use, or forget it.
+    ///
+    /// A path that is not an install is refused: the watcher would then point the canvas at a
+    /// folder that holds no game.
+    static func store(_ url: URL?) throws {
         guard let url else {
             try? FileManager.default.removeItem(at: fileURL)
             return
         }
-        try? (url.path + "\n").write(to: fileURL, atomically: true, encoding: .utf8)
+        guard url.path.hasPrefix("/"), !url.path.contains("\n"), let valid = validated(url) else {
+            throw StoreError.invalidPath
+        }
+        try (valid.path + "\n").write(to: fileURL, atomically: true, encoding: .utf8)
     }
 
     static func discovered() -> URL? {

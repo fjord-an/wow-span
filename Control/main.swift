@@ -21,6 +21,9 @@ final class ControlApp: NSObject, NSApplicationDelegate {
     private var loadedSelection: DisplaySelection?
     private var loaded = false
     private var editingLayout = false
+    /// The install Spotlight found. Looking it up is slow, so it happens off the main thread.
+    private var discoveredInstall: URL?
+    private var discovering = false
     private var directory: URL { Bundle.main.bundleURL.deletingLastPathComponent() }
     private var helperRunning: Bool {
         !NSRunningApplication.runningApplications(withBundleIdentifier: SpanPreferences.domain).isEmpty
@@ -93,6 +96,8 @@ final class ControlApp: NSObject, NSApplicationDelegate {
         events.addObserver(self, selector: #selector(update(_:)), name: SpanPreferences.changed, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(update(_:)),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(windowActivated(_:)),
+                                               name: NSWindow.didBecomeKeyNotification, object: window)
         let workspace = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             workspace.addObserver(self, selector: #selector(update(_:)), name: name, object: nil)
@@ -103,10 +108,12 @@ final class ControlApp: NSObject, NSApplicationDelegate {
         window.center()
         refresh()
         window.makeKeyAndOrderFront(nil)
+        refreshDiscovery()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         window.makeKeyAndOrderFront(nil)
+        refreshDiscovery()
         return true
     }
 
@@ -114,6 +121,7 @@ final class ControlApp: NSObject, NSApplicationDelegate {
         prefs.defaults.synchronize()
         refresh()
     }
+    @objc private func windowActivated(_ note: Notification) { refreshDiscovery() }
     @objc private func toggleEnabled() { prefs.setEnabled(enabled.state == .on); refresh() }
     @objc private func toggleMenuBar() { prefs.setShowsMenuBar(menuBar.state == .on); refresh() }
 
@@ -200,13 +208,24 @@ final class ControlApp: NSObject, NSApplicationDelegate {
             alert.beginSheetModal(for: window)
             return
         }
-        GameInstall.store(valid)
+        do {
+            try GameInstall.store(valid)
+        } catch {
+            // The previous choice stays: the watcher must keep using an install that works.
+            let alert = NSAlert()
+            alert.messageText = "That folder could not be saved"
+            alert.informativeText = error.localizedDescription
+            alert.beginSheetModal(for: window)
+            return
+        }
         refresh()
+        refreshDiscovery()
     }
 
     @objc private func forgetGameInstall() {
-        GameInstall.store(nil)
+        try? GameInstall.store(nil)
         refresh()
+        refreshDiscovery()
     }
     @objc private func openPermissions() {
         DistributedNotificationCenter.default().postNotificationName(SpanPreferences.openPermissions,
@@ -253,17 +272,40 @@ final class ControlApp: NSObject, NSApplicationDelegate {
 
     private func updateGameInstall() {
         let chosen = GameInstall.stored()
-        let found = GameInstall.discovered()
-        forgetInstall.isEnabled = chosen != nil
+        let saved = GameInstall.savedPath()
+        // A saved path that no longer points at an install is not usable, but the user can
+        // still reset it.
+        forgetInstall.isEnabled = saved != nil
         if let chosen {
             gameInstall.stringValue = "Using \(chosen.path)"
             gameInstall.textColor = .labelColor
-        } else if let found {
+        } else if let found = discoveredInstall {
             gameInstall.stringValue = "Found \(found.path)"
             gameInstall.textColor = .labelColor
+        } else if let saved {
+            gameInstall.stringValue = "The install at \(saved) is gone. Choose it again, or use automatic."
+            gameInstall.textColor = .systemRed
         } else {
             gameInstall.stringValue = "World of Warcraft was not found. Choose its install folder so WowSpan can start the canvas before the game launches."
             gameInstall.textColor = .systemRed
+        }
+    }
+
+    // Ask Spotlight where the game is.
+    //
+    // Spotlight is slow and the answer is not needed right away, so the lookup runs off the
+    // main thread and the result comes back on it.
+    private func refreshDiscovery() {
+        guard !discovering else { return }
+        discovering = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let found = GameInstall.discovered()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.discovering = false
+                self.discoveredInstall = found
+                self.updateGameInstall()
+            }
         }
     }
 }

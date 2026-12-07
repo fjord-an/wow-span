@@ -41,7 +41,7 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>com.scottlandes.wow-span</string>
   <key>CFBundleName</key><string>WowSpan</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>2.6.0</string>
+  <key>CFBundleShortVersionString</key><string>2.6.1</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
@@ -75,7 +75,7 @@ cat > "$control/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>com.scottlandes.wow-span.control</string>
   <key>CFBundleName</key><string>WowSpan Control</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>2.6.0</string>
+  <key>CFBundleShortVersionString</key><string>2.6.1</string>
 </dict></plist>
 PLIST
 codesign -f -s "${identity:--}" --timestamp=none "$control"
