@@ -7,7 +7,9 @@
 set -e
 dir=${0:A:h}
 build=0
-[[ $1 == --build ]] && build=1
+grant=0
+if [[ $1 == --build ]]; then build=1; fi
+if [[ $1 == --grant ]]; then grant=1; fi
 if (( build )) || [[ ! -d "$dir/WowSpan.app" || ! -d "$dir/WowSpan Control.app" ]]; then
   "$dir/build.sh"
 else
@@ -35,6 +37,10 @@ fi
 mv -f "$tmp" "$plist"
 launchctl bootout gui/$(id -u)/com.scottlandes.wow-span 2>/dev/null || true
 launchctl bootstrap gui/$(id -u) $plist
+if (( grant )) && [[ -x "$dir/WowSpan.app/Contents/MacOS/wow-span" ]]; then
+  # Ask macOS for Screen Recording and Accessibility, and open the matching settings panes.
+  "$dir/WowSpan.app/Contents/MacOS/wow-span" --grant
+fi
 echo "Installed. Allow $dir/WowSpan.app in Screen & System Audio Recording and Accessibility in System Settings."
 echo "Open $dir/WowSpan Control.app or use the WoW Span menu bar item to manage the helper."
 echo "Keep this folder where it is: the helper and the watcher share state in it."

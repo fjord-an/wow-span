@@ -32,6 +32,13 @@ cp "$repo/install.sh" "$checkout/install.sh"
 cp "$repo/wow-span-watch.sh" "$checkout/wow-span-watch.sh"
 # The bundles are already built: the installer must not need a compiler.
 mkdir -p "$checkout/WowSpan.app/Contents/MacOS" "$checkout/WowSpan Control.app/Contents/MacOS"
+# A helper that records how it was called, so the grant request can be checked.
+grantlog="$tmp/grant.log"
+cat > "$checkout/WowSpan.app/Contents/MacOS/wow-span" <<'FAKE'
+#!/bin/zsh
+print -r -- "$*" >> "$GRANT_LOG"
+FAKE
+chmod +x "$checkout/WowSpan.app/Contents/MacOS/wow-span"
 
 # A fake launchctl that records what it was asked to do, and complains when it is handed a
 # plist that does not parse.
@@ -57,6 +64,7 @@ chmod +x "$bin/pkill"
 export HOME="$tmp/home"
 mkdir -p "$HOME"
 export LAUNCHCTL_LOG="$log"
+export GRANT_LOG="$grantlog"
 PATH="$bin:$PATH" /bin/zsh "$checkout/install.sh" > "$tmp/install.out" 2>&1 || {
   print -u2 "the installer failed:"
   cat "$tmp/install.out"
@@ -108,6 +116,38 @@ if grep -q "$checkout" "$tmp/uninstall.out"; then
   ok "the cleaned folder is printed"
 else
   bad "the cleaned folder is printed" "$(cat "$tmp/uninstall.out")"
+fi
+
+# The double-clickable installer: macOS marks downloads, so it clears the flag, installs the
+# watcher and asks macOS for the two permissions.
+if [[ -f "$repo/Install WowSpan.command" ]]; then
+  ok "the archive carries a double-clickable installer"
+else
+  bad "the archive carries a double-clickable installer" "no Install WowSpan.command in the repo"
+fi
+cp "$repo/Install WowSpan.command" "$checkout/Install WowSpan.command" 2>/dev/null
+chmod +x "$checkout/Install WowSpan.command" 2>/dev/null
+xattr -w com.apple.quarantine '0081;test;Test;' "$checkout" 2>/dev/null
+rm -f "$grantlog"
+PATH="$bin:$PATH" /bin/zsh "$checkout/Install WowSpan.command" > "$tmp/command.out" 2>&1 || {
+  print -u2 "the double-clickable installer failed:"
+  cat "$tmp/command.out"
+  exit 1
+}
+if xattr -p com.apple.quarantine "$checkout" > /dev/null 2>&1; then
+  bad "the installer clears the quarantine flag" "the flag is still set"
+else
+  ok "the installer clears the quarantine flag"
+fi
+if [[ -f $HOME/Library/LaunchAgents/com.scottlandes.wow-span.plist ]]; then
+  ok "the installer installs the watcher"
+else
+  bad "the installer installs the watcher" "no LaunchAgent was written"
+fi
+if grep -q -- "--grant" "$grantlog" 2>/dev/null; then
+  ok "the installer asks macOS for the permissions"
+else
+  bad "the installer asks macOS for the permissions" "the helper was not asked to grant: $(cat "$grantlog" 2>/dev/null)"
 fi
 
 print "1..$checks"

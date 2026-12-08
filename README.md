@@ -23,7 +23,7 @@ game starts, but screen capture runs only while the game is in front and the mir
 ## Requirements
 
 - macOS on Apple silicon (tested on macOS 27, M5 Pro) with two monitors
-- Xcode or the Command Line Tools (`xcode-select --install`) for `swiftc`
+- Xcode or the Command Line Tools (`xcode-select --install`) only if you build from source
 - Offhand installed in WoW
 
 **You do not need BetterDisplay, DeskPad or any other virtual-display tool.** wow-span creates the
@@ -32,22 +32,35 @@ also does its own mirroring, so there is nothing else to install or keep running
 
 ## Install
 
+**From a release build:**
+
+1. Download `wow-span-<version>.zip` from the releases page and unzip it.
+2. Right-click **Install WowSpan.command** and choose **Open**. macOS asks once, because the
+   file came from the internet.
+3. Turn on WowSpan under **Screen & System Audio Recording** and **Accessibility**. The
+   installer opens both panes for you.
+4. Launch WoW.
+
+The installer clears the download mark macOS puts on files, installs the watcher, and asks macOS
+for the two permissions, so there is nothing else to configure. The watcher sets WoW's windowed
+resolution to the span size, so WoW has to start after the install, not before.
+
+Every release has a `.sha256` file next to the archive. To check a download:
+
+```sh
+shasum -a 256 ~/Downloads/wow-span-2.6.2.zip
+```
+
+**From source:**
+
 ```sh
 git clone https://github.com/fjord-an/wow-span.git ~/wow-span
 ~/wow-span/install.sh
 ```
 
-Or download a release build, unzip it, and run `install.sh` from inside it.
-
 Keep the extracted folder in one writable place, such as `~/wow-span`. The helper, the watcher
 and the control app share state in that folder, so moving or deleting it while the game is
 running breaks the setup.
-
-**A downloaded app is quarantined by macOS**, which stops it from opening at all. Clear it once:
-
-```sh
-xattr -dr com.apple.quarantine ~/wow-span
-```
 
 The release archive already contains the signed apps, so `install.sh` needs neither Xcode nor
 the Command Line Tools. Building from source does: run `xcode-select --install` first.
